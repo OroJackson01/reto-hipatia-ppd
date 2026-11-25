@@ -1,0 +1,9 @@
+numpy
+pandas==2.3.1
+scipy
+openpyxl
+matplotlib==3.10.3
+Pillow==11.3.0
+pyproj==3.7.1
+Shapely==2.1.1
+trimesh[all]

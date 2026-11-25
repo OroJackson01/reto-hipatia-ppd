@@ -1,0 +1,180 @@
+"""Editable boundary between the practice harness and the thermal model.
+
+High-performance native C++ integration with dynamic array sizing.
+Preserves the fixed practice contract and zero-copy contiguous memory interface.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+import numpy as np
+
+from practice.infrastructure.contracts import ThermalInput, ThermalOutput
+
+# Localizar la biblioteca dinámica compilada (.so en Linux, .dll en Windows)
+_CPP_DIR = Path(__file__).resolve().parent.parent.parent / "cpp"
+_DLL_PATH = _CPP_DIR / "libhipatia_native.so" if (_CPP_DIR / "libhipatia_native.so").exists() else _CPP_DIR / "libhipatia_native.dll"
+
+class ThermalInputsPlanar(ctypes.Structure):
+  _fields_ = [
+    ("number_cells", ctypes.c_int32),
+    ("number_steps", ctypes.c_int32),
+    ("number_roots", ctypes.c_int32),
+    ("number_coeff", ctypes.c_int32),
+    ("coeff_a_ctf_flip", ctypes.POINTER(ctypes.c_double)),
+    ("coeff_b_ctf_flip", ctypes.POINTER(ctypes.c_double)),
+    ("coeff_c_ctf_flip", ctypes.POINTER(ctypes.c_double)),
+    ("coeff_d_ctf_flip", ctypes.POINTER(ctypes.c_double)),
+    ("coeff_a0", ctypes.POINTER(ctypes.c_double)),
+    ("coeff_b0", ctypes.POINTER(ctypes.c_double)),
+    ("coeff_c0", ctypes.POINTER(ctypes.c_double)),
+    ("emissivity", ctypes.POINTER(ctypes.c_double)),
+    ("view_factor_matrix", ctypes.POINTER(ctypes.c_double)),
+    ("solar_global_irradiance", ctypes.POINTER(ctypes.c_double)),
+    ("sky_irradiance_eps", ctypes.POINTER(ctypes.c_double)),
+    ("ground_irradiance_eps", ctypes.POINTER(ctypes.c_double)),
+    ("outdoor_air_temperature", ctypes.POINTER(ctypes.c_double)),
+    ("indoor_air_temperature", ctypes.POINTER(ctypes.c_double)),
+    ("indoor_convective_coeff", ctypes.c_double),
+    ("outdoor_convective_coeff", ctypes.c_double),
+  ]
+
+class ThermalOutputsPlanar(ctypes.Structure):
+  _fields_ = [
+    ("temperature_indoor", ctypes.POINTER(ctypes.c_double)),
+    ("temperature_outdoor", ctypes.POINTER(ctypes.c_double)),
+    ("heat_flux_indoor", ctypes.POINTER(ctypes.c_double)),
+    ("heat_flux_outdoor", ctypes.POINTER(ctypes.c_double)),
+    ("radiant_heat_flux", ctypes.POINTER(ctypes.c_double)),
+    ("long_radiant_heat_flux", ctypes.POINTER(ctypes.c_double)),
+    ("radiosity", ctypes.POINTER(ctypes.c_double)),
+    ("number_iterations", ctypes.POINTER(ctypes.c_int32)),
+    ("convergence_indoor", ctypes.POINTER(ctypes.c_uint8)),
+    ("convergence_outdoor", ctypes.POINTER(ctypes.c_uint8)),
+  ]
+
+_lib = None
+if _DLL_PATH.exists():
+  try:
+    _lib = ctypes.CDLL(str(_DLL_PATH))
+    _lib.hipatia_thermal_run.argtypes = [
+      ctypes.POINTER(ThermalInputsPlanar),
+      ctypes.POINTER(ThermalOutputsPlanar),
+    ]
+    _lib.hipatia_thermal_run.restype = ctypes.c_int
+  except Exception as e:
+    _lib = None
+
+def _c_ptr_double(arr: np.ndarray):
+  return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+def _c_ptr_int32(arr: np.ndarray):
+  return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+
+def _c_ptr_uint8(arr: np.ndarray):
+  return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
+def run_thermal_model(data: ThermalInput) -> ThermalOutput:
+  """Run the thermal implementation while preserving the practice contract."""
+  if _lib is None:
+    from modules.hipatia_thermal.hipatia_thermal import run_hipatia_thermal
+    return run_hipatia_thermal(data)
+
+  arrays = data.arrays
+  N = len(arrays['emissivity'])
+  T = len(arrays['outdoor_air_temperature'])
+  num_roots = int(arrays['number_roots_maximum'].item())
+  num_coeff = int(arrays['number_coefficients_ctf'].item())
+
+  # Asegurar contigüidad y tipos float64 planos en memoria
+  coeff_a = np.ascontiguousarray(arrays['coefficient_a_ctf_flip'], dtype=np.float64)
+  coeff_b = np.ascontiguousarray(arrays['coefficient_b_ctf_flip'], dtype=np.float64)
+  coeff_c = np.ascontiguousarray(arrays['coefficient_c_ctf_flip'], dtype=np.float64)
+  coeff_d = np.ascontiguousarray(arrays['coefficient_d_ctf_flip'], dtype=np.float64)
+
+  coeff_a0 = np.ascontiguousarray(arrays['coefficient_a0'], dtype=np.float64)
+  coeff_b0 = np.ascontiguousarray(arrays['coefficient_b0'], dtype=np.float64)
+  coeff_c0 = np.ascontiguousarray(arrays['coefficient_c0'], dtype=np.float64)
+  emissivity = np.ascontiguousarray(arrays['emissivity'], dtype=np.float64)
+
+  vf_matrix = np.ascontiguousarray(arrays['view_factor_matrix'], dtype=np.float64)
+
+  solar_global = np.ascontiguousarray(arrays['solar_global_irradiance'], dtype=np.float64)
+  sky_irr = np.ascontiguousarray(arrays['sky_irradiance_eps'], dtype=np.float64)
+  ground_irr = np.ascontiguousarray(arrays['ground_irradiance_eps'], dtype=np.float64)
+
+  outdoor_temp = np.ascontiguousarray(arrays['outdoor_air_temperature'], dtype=np.float64)
+  indoor_temp = np.ascontiguousarray(arrays['indoor_air_temperature'], dtype=np.float64)
+
+  hc_i = float(arrays['indoor_convective_coefficient'].item())
+  hc_o = float(arrays['outdoor_convective_coefficient'].item())
+
+  in_planar = ThermalInputsPlanar(
+    number_cells=N,
+    number_steps=T,
+    number_roots=num_roots,
+    number_coeff=num_coeff,
+    coeff_a_ctf_flip=_c_ptr_double(coeff_a),
+    coeff_b_ctf_flip=_c_ptr_double(coeff_b),
+    coeff_c_ctf_flip=_c_ptr_double(coeff_c),
+    coeff_d_ctf_flip=_c_ptr_double(coeff_d),
+    coeff_a0=_c_ptr_double(coeff_a0),
+    coeff_b0=_c_ptr_double(coeff_b0),
+    coeff_c0=_c_ptr_double(coeff_c0),
+    emissivity=_c_ptr_double(emissivity),
+    view_factor_matrix=_c_ptr_double(vf_matrix),
+    solar_global_irradiance=_c_ptr_double(solar_global),
+    sky_irradiance_eps=_c_ptr_double(sky_irr),
+    ground_irradiance_eps=_c_ptr_double(ground_irr),
+    outdoor_air_temperature=_c_ptr_double(outdoor_temp),
+    indoor_air_temperature=_c_ptr_double(indoor_temp),
+    indoor_convective_coeff=hc_i,
+    outdoor_convective_coeff=hc_o,
+  )
+
+  # Reservar matrices de salida
+  temperature_indoor = np.zeros((T, N), dtype=np.float64)
+  temperature_outdoor = np.zeros((T, N), dtype=np.float64)
+  heat_flux_indoor = np.zeros((T, N), dtype=np.float64)
+  heat_flux_outdoor = np.zeros((T, N), dtype=np.float64)
+  radiant_heat_flux = np.zeros((T, N), dtype=np.float64)
+  long_radiant_heat_flux = np.zeros((T, N), dtype=np.float64)
+  radiosity = np.zeros((T, N), dtype=np.float64)
+  number_iterations = np.zeros(T, dtype=np.int32)
+  conv_in_u8 = np.zeros(T, dtype=np.uint8)
+  conv_out_u8 = np.zeros(T, dtype=np.uint8)
+
+  out_planar = ThermalOutputsPlanar(
+    temperature_indoor=_c_ptr_double(temperature_indoor),
+    temperature_outdoor=_c_ptr_double(temperature_outdoor),
+    heat_flux_indoor=_c_ptr_double(heat_flux_indoor),
+    heat_flux_outdoor=_c_ptr_double(heat_flux_outdoor),
+    radiant_heat_flux=_c_ptr_double(radiant_heat_flux),
+    long_radiant_heat_flux=_c_ptr_double(long_radiant_heat_flux),
+    radiosity=_c_ptr_double(radiosity),
+    number_iterations=_c_ptr_int32(number_iterations),
+    convergence_indoor=_c_ptr_uint8(conv_in_u8),
+    convergence_outdoor=_c_ptr_uint8(conv_out_u8),
+  )
+
+  ret = _lib.hipatia_thermal_run(ctypes.byref(in_planar), ctypes.byref(out_planar))
+  if ret != 0:
+    raise RuntimeError(f"hipatia_thermal_run fallo con codigo {ret}")
+
+  outputs = {
+    'surface_temperature_indoor': temperature_indoor,
+    'surface_temperature_outdoor': temperature_outdoor,
+    'surface_heat_flux_indoor': heat_flux_indoor,
+    'surface_heat_flux_outdoor': heat_flux_outdoor,
+    'surface_radiant_heat_flux': radiant_heat_flux,
+    'surface_long_radiant_heat_flux': long_radiant_heat_flux,
+    'surface_radiosity': radiosity,
+    'number_iterations': number_iterations,
+    'convergence_indoor': conv_in_u8.astype(bool),
+    'convergence_outdoor': conv_out_u8.astype(bool),
+  }
+  return ThermalOutput(arrays=outputs)
+
+
+__all__ = ['run_thermal_model']
