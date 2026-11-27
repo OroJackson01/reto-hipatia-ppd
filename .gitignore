@@ -1,0 +1,16 @@
+# Datos oficiales (~3 GB, zona fija)
+data/
+
+# Compilados y carpetas de build C/C++
+*.dll
+*.so
+*.exe
+*.o
+*.obj
+build/
+cmake-build-*/
+
+# Cache de Python y salidas de validacion
+__pycache__/
+*.pyc
+report.json

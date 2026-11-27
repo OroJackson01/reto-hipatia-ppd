@@ -1,0 +1,170 @@
+"""Editable boundary of the short-wave radiation model (Fase 1: 1_Secuencial_Cpp)."""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import os
+from pathlib import Path
+import numpy as np
+
+if hasattr(os, "add_dll_directory"):
+  for _dll_dir in (r"C:\mingw64\bin", r"C:\Program Files\Microsoft MPI\Bin"):
+    if os.path.isdir(_dll_dir):
+      os.add_dll_directory(_dll_dir)
+
+from modules.hipatia_rad.beam_irradiance import calculate_beam_irradiance
+from modules.hipatia_rad.diffuse_irradiance import (
+  calculate_diffuse_irradiance_isotropic,
+  calculate_diffuse_irradiance_anisotropic_perez,
+)
+from modules.hipatia_rad.global_irradiance import calculate_global_irradiance
+from modules.hipatia_rad.annual_cell_shading_metrics import calculate_annual_cell_shading_metrics
+from modules.hipatia_rad.energy_balance import calculate_energy_balance
+from exports_and_plots.rad_outputs import save_global_irradiance_to_csv
+from practice.infrastructure.contracts import RadiationConfiguration, RadiationOutput
+
+# Selector dinámico de implementación: 1_Secuencial_Cpp, 2_OpenMP_Cpp, 3_MPI_Cpp (por defecto)
+_STUDENT_DIR = Path(__file__).resolve().parent
+_IMPL = os.environ.get("HIPATIA_IMPL", "3_MPI_Cpp")
+_CANDIDATES = [
+  _STUDENT_DIR / _IMPL / "libhipatia_native.so",
+  _STUDENT_DIR / _IMPL / "libhipatia_native.dll",
+  _STUDENT_DIR / "libhipatia_native.so",
+  _STUDENT_DIR / "libhipatia_native.dll",
+]
+_DLL_PATH = next((p for p in _CANDIDATES if p.exists()), _CANDIDATES[1])
+
+_lib = None
+if _DLL_PATH.exists():
+  try:
+    _lib = ctypes.CDLL(str(_DLL_PATH))
+    _lib.hipatia_reflected_irradiance_run.argtypes = [
+      ctypes.c_int32,
+      ctypes.c_int32,
+      ctypes.POINTER(ctypes.c_float),
+      ctypes.POINTER(ctypes.c_float),
+      ctypes.POINTER(ctypes.c_float),
+      ctypes.POINTER(ctypes.c_float),
+      ctypes.POINTER(ctypes.c_float),
+    ]
+    _lib.hipatia_reflected_irradiance_run.restype = ctypes.c_int
+    if hasattr(_lib, "hipatia_mpi_finalize"):
+      _lib.hipatia_mpi_finalize.argtypes = []
+      _lib.hipatia_mpi_finalize.restype = None
+      atexit.register(_lib.hipatia_mpi_finalize)
+  except Exception:
+    _lib = None
+
+
+def _calculate_reflected_irradiance_native(district):
+  """Fast native calculation of multiple reflections with single O(N^3) precalculation."""
+  view_factors_obj = district.urban_surfaces_view_factors
+  view_factors = view_factors_obj.values
+  surface_index = view_factors_obj.surface_index
+
+  direct_rows = []
+  diffuse_rows = []
+  reflectivities = []
+  surface_ids = []
+  all_cells = []
+
+  for surface in district.urban_surfaces:
+    for cell in surface.cells:
+      direct_rows.append(cell.beam_irradiance['hour'])
+      diffuse_rows.append(cell.diffuse_irradiance['hour'])
+      reflectivities.append(cell.short_wave_reflectivity)
+      surface_ids.append(cell.id)
+      all_cells.append(cell)
+
+  beam_irr = np.ascontiguousarray(direct_rows, dtype=np.float32)
+  diff_irr = np.ascontiguousarray(diffuse_rows, dtype=np.float32)
+  refl = np.ascontiguousarray(reflectivities, dtype=np.float32)
+  N, T = beam_irr.shape
+
+  surface_indices = np.array([surface_index[sid] for sid in surface_ids], dtype=np.int64)
+  vf = np.ascontiguousarray(view_factors[np.ix_(surface_indices, surface_indices)], dtype=np.float32)
+
+  reflected_out = np.empty((N, T), dtype=np.float32)
+
+  ptr_refl = refl.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+  ptr_vf = vf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+  ptr_beam = beam_irr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+  ptr_diff = diff_irr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+  ptr_out = reflected_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+  ret = _lib.hipatia_reflected_irradiance_run(
+    N, T, ptr_refl, ptr_vf, ptr_beam, ptr_diff, ptr_out
+  )
+  if ret != 0:
+    raise RuntimeError(f"hipatia_reflected_irradiance_run fallo con codigo {ret}")
+
+  for i, cell in enumerate(all_cells):
+    cell.reflected_irradiance['hour'] = reflected_out[i]
+
+  terrain_surface = next((s for s in district.urban_surfaces if getattr(s, 'type', None) == 'Terrain'), None)
+  terrain_albedos = [float(cell.short_wave_reflectivity) for cell in terrain_surface.cells]
+  terrain_reflectivity = float(np.mean(terrain_albedos))
+  first_cell = terrain_surface.cells[0]
+  terrain_ghi = (np.asarray(first_cell.unoccluded_beam_irradiance, dtype=np.float32)
+                 + np.asarray(first_cell.unoccluded_diffuse_irradiance, dtype=np.float32))
+
+  for surface in district.urban_surfaces:
+    ground_view_factor = float(0.5 * (1.0 - np.cos(float(surface.normal_zenith_angle))))
+    surface_unoccluded_reflected = terrain_reflectivity * terrain_ghi * ground_view_factor
+    for cell in surface.cells:
+      cell.unoccluded_reflected_irradiance = surface_unoccluded_reflected
+
+  return reflected_out
+
+
+def run_radiation_model(district, config: RadiationConfiguration) -> RadiationOutput:
+  """Compute short-wave radiation over the geometry-ready District."""
+  if _lib is None:
+    from modules.hipatia_rad.hipatia_rad import run_hipatia_rad
+    run_hipatia_rad(
+      district,
+      config.beam_rad_mode,
+      config.sky_model,
+      config.min_solar_elevation,
+      config.save_outputs,
+      config.output_path,
+      config.verbose,
+    )
+    return RadiationOutput(district=district)
+
+  weather = district.boundaries_weather_data
+  solar_az, solar_elev = weather['solar_az'], weather['solar_elev']
+  beam_horiz, diffuse_horiz = weather['beam_horiz'], weather['diffuse_horiz']
+  patches = district.patches_data['patch_data']
+
+  calculate_beam_irradiance(
+    config.beam_rad_mode, district, patches, solar_az, solar_elev, beam_horiz, config.min_solar_elevation
+  )
+
+  if config.sky_model == 'anisotropic-perez':
+    calculate_diffuse_irradiance_anisotropic_perez(
+      district, patches, diffuse_horiz, beam_horiz, solar_az, solar_elev, config.min_solar_elevation
+    )
+  else:
+    calculate_diffuse_irradiance_isotropic(
+      district, diffuse_horiz, solar_elev, config.min_solar_elevation
+    )
+
+  _calculate_reflected_irradiance_native(district)
+
+  global_irradiance = calculate_global_irradiance(district)
+
+  calculate_annual_cell_shading_metrics(district)
+
+  calculate_energy_balance(district, config.min_solar_elevation, config.verbose)
+
+  if config.save_outputs:
+    save_global_irradiance_to_csv(
+      config.output_path, weather['hour_year'], district.urban_surfaces, global_irradiance
+    )
+
+  return RadiationOutput(district=district)
+
+
+__all__ = ['run_radiation_model']
