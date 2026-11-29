@@ -1,5 +1,6 @@
 #include "thermal_kernel.h"
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -12,23 +13,30 @@ static const double CTE_KELVIN = 273.15;
 /**
  * Inversión de matriz general N x N mediante eliminación de Gauss-Jordan con pivoteo parcial.
  * Complejidad: O(N^3). Se ejecuta una sola vez al inicio de la simulación.
+ *
+ * Optimización: normalización y eliminación empiezan en k = col (las columnas < col de la parte
+ * izquierda ya son cero y no se vuelven a leer). La mitad derecha recibe las mismas operaciones
+ * que antes, por lo que la inversa es idéntica bit a bit.
  */
 static bool invert_matrix_gauss_jordan(int n, const double* A, double* inv) {
-    std::vector<double> aug(n * 2 * n);
+    const size_t w = 2 * (size_t)n;
+    std::vector<double> aug((size_t)n * w);
 
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
-            aug[i * 2 * n + j] = A[i * n + j];
-            aug[i * 2 * n + (n + j)] = (i == j) ? 1.0 : 0.0;
+            aug[(size_t)i * w + j] = A[(size_t)i * n + j];
+            aug[(size_t)i * w + (n + j)] = (i == j) ? 1.0 : 0.0;
         }
     }
+
+    const int w_i = (int)w;
 
     for (int col = 0; col < n; ++col) {
         // Búsqueda del pivote máximo en la columna
         int pivot_row = col;
-        double max_val = std::fabs(aug[col * 2 * n + col]);
+        double max_val = std::fabs(aug[(size_t)col * w + col]);
         for (int r = col + 1; r < n; ++r) {
-            double val = std::fabs(aug[r * 2 * n + col]);
+            double val = std::fabs(aug[(size_t)r * w + col]);
             if (val > max_val) {
                 max_val = val;
                 pivot_row = r;
@@ -41,26 +49,28 @@ static bool invert_matrix_gauss_jordan(int n, const double* A, double* inv) {
 
         // Intercambio de filas
         if (pivot_row != col) {
-            for (int k = 0; k < 2 * n; ++k) {
-                std::swap(aug[col * 2 * n + k], aug[pivot_row * 2 * n + k]);
+            for (int k = 0; k < w_i; ++k) {
+                std::swap(aug[(size_t)col * w + k], aug[(size_t)pivot_row * w + k]);
             }
         }
 
-        // Normalización de la fila pivote
-        double pivot = aug[col * 2 * n + col];
-        double inv_pivot = 1.0 / pivot;
-        for (int k = 0; k < 2 * n; ++k) {
-            aug[col * 2 * n + k] *= inv_pivot;
+        double* row_c = &aug[(size_t)col * w];
+
+        // Normalización de la fila pivote (solo k >= col)
+        const double inv_pivot = 1.0 / row_c[col];
+        for (int k = col; k < w_i; ++k) {
+            row_c[k] *= inv_pivot;
         }
 
-        // Eliminación en las demás filas
+        // Eliminación en las demás filas (solo k >= col)
         for (int r = 0; r < n; ++r) {
-            if (r != col) {
-                double factor = aug[r * 2 * n + col];
-                if (std::fabs(factor) > 1e-18) {
-                    for (int k = 0; k < 2 * n; ++k) {
-                        aug[r * 2 * n + k] -= factor * aug[col * 2 * n + k];
-                    }
+            if (r == col) continue;
+            double* __restrict row_r = &aug[(size_t)r * w];
+            const double factor = row_r[col];
+            if (std::fabs(factor) > 1e-18) {
+                const double* __restrict pc = row_c;
+                for (int k = col; k < w_i; ++k) {
+                    row_r[k] -= factor * pc[k];
                 }
             }
         }
@@ -69,11 +79,31 @@ static bool invert_matrix_gauss_jordan(int n, const double* A, double* inv) {
     // Copiar la parte derecha a la matriz inversa
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
-            inv[i * n + j] = aug[i * 2 * n + (n + j)];
+            inv[(size_t)i * n + j] = aug[(size_t)i * w + (n + j)];
         }
     }
 
     return true;
+}
+
+/**
+ * Producto escalar con 4 acumuladores independientes para ocultar la latencia de la suma FP64.
+ * (Cambia el orden de suma respecto al bucle secuencial: diferencias ~1e-16 relativas.)
+ */
+static inline double dot_unrolled4(const double* __restrict a, const double* __restrict b, int n) {
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    int j = 0;
+    for (; j + 4 <= n; j += 4) {
+        s0 += a[j + 0] * b[j + 0];
+        s1 += a[j + 1] * b[j + 1];
+        s2 += a[j + 2] * b[j + 2];
+        s3 += a[j + 3] * b[j + 3];
+    }
+    double s = (s0 + s1) + (s2 + s3);
+    for (; j < n; ++j) {
+        s += a[j] * b[j];
+    }
+    return s;
 }
 
 int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out) {
@@ -89,22 +119,22 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
 
     // 1. Precomputar matriz F = FF * (eps[:, None] - 1.0) + I
     // F(i, j) = FF(i, j) * (emissivity[i] - 1.0) + (i == j ? 1.0 : 0.0)
-    std::vector<double> F(N * N);
+    std::vector<double> F((size_t)N * N);
     std::vector<double> FF_row_sums(N, 0.0);
 
     for (int i = 0; i < N; ++i) {
         double eps_minus_1 = in->emissivity[i] - 1.0;
         double row_sum = 0.0;
         for (int j = 0; j < N; ++j) {
-            double ff_val = in->view_factor_matrix[i * N + j];
+            double ff_val = in->view_factor_matrix[(size_t)i * N + j];
             row_sum += ff_val;
-            F[i * N + j] = ff_val * eps_minus_1 + ((i == j) ? 1.0 : 0.0);
+            F[(size_t)i * N + j] = ff_val * eps_minus_1 + ((i == j) ? 1.0 : 0.0);
         }
         FF_row_sums[i] = row_sum;
     }
 
     // Invertir F una única vez O(N^3)
-    std::vector<double> F_inv(N * N);
+    std::vector<double> F_inv((size_t)N * N);
     if (!invert_matrix_gauss_jordan(N, F.data(), F_inv.data())) {
         return -2; // Fallo de inversión
     }
@@ -132,43 +162,46 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
         const double Tinf_o = in->outdoor_air_temperature[step];
         const double Tinf_i = in->indoor_air_temperature[step];
 
-        // 1) Convolución CTF: memoria térmica de horas anteriores
-        int h = (step < num_roots) ? step : num_roots;
-        for (int j = 0; j < N; ++j) {
-            double sum_hi = 0.0;
-            double sum_ho = 0.0;
-            for (int k = 0; k < h; ++k) {
-                int coeff_row = num_coeff - h + k;
-                int hist_step = step - h + k;
-
-                int c_idx = coeff_row * N + j;
-                int h_idx = hist_step * N + j;
-
-                double ca = in->coeff_a_ctf_flip[c_idx];
-                double cb = in->coeff_b_ctf_flip[c_idx];
-                double cc = in->coeff_c_ctf_flip[c_idx];
-                double cd = in->coeff_d_ctf_flip[c_idx];
-
-                double ti = out->temperature_indoor[h_idx];
-                double to = out->temperature_outdoor[h_idx];
-                double qi = out->heat_flux_indoor[h_idx];
-                double qo = out->heat_flux_outdoor[h_idx];
-
-                sum_hi += ca * ti - cb * to - cd * qi;
-                sum_ho += cb * ti + cc * to - cd * qo;
+        // 1) Convolución CTF: memoria térmica de horas anteriores.
+        //    k fuera, j dentro (stride-1 sobre celdas). Para cada celda j el orden de suma
+        //    sobre k es el mismo que antes -> resultado idéntico bit a bit.
+        const int h = (step < num_roots) ? step : num_roots;
+        {
+            double* __restrict hi = history_indoor.data();
+            double* __restrict ho = history_outdoor.data();
+            for (int j = 0; j < N; ++j) {
+                hi[j] = 0.0;
+                ho[j] = 0.0;
             }
-            history_indoor[j] = sum_hi;
-            history_outdoor[j] = sum_ho;
+            for (int k = 0; k < h; ++k) {
+                const size_t coeff_off = (size_t)(num_coeff - h + k) * N;
+                const size_t hist_off = (size_t)(step - h + k) * N;
+
+                const double* __restrict ca = in->coeff_a_ctf_flip + coeff_off;
+                const double* __restrict cb = in->coeff_b_ctf_flip + coeff_off;
+                const double* __restrict cc = in->coeff_c_ctf_flip + coeff_off;
+                const double* __restrict cd = in->coeff_d_ctf_flip + coeff_off;
+
+                const double* __restrict ti = out->temperature_indoor + hist_off;
+                const double* __restrict to = out->temperature_outdoor + hist_off;
+                const double* __restrict qi = out->heat_flux_indoor + hist_off;
+                const double* __restrict qo = out->heat_flux_outdoor + hist_off;
+
+                for (int j = 0; j < N; ++j) {
+                    hi[j] += ca[j] * ti[j] - cb[j] * to[j] - cd[j] * qi[j];
+                    ho[j] += cb[j] * ti[j] + cc[j] * to[j] - cd[j] * qo[j];
+                }
+            }
         }
 
         // 2) Predictor lineal para la primera estimación
-        double* cur_temp_out = &out->temperature_outdoor[step * N];
-        double* cur_temp_in = &out->temperature_indoor[step * N];
-        double* cur_flux_out = &out->heat_flux_outdoor[step * N];
-        double* cur_flux_in = &out->heat_flux_indoor[step * N];
-        double* cur_rad_flux = &out->radiant_heat_flux[step * N];
-        double* cur_long_rad = &out->long_radiant_heat_flux[step * N];
-        double* cur_radiosity = &out->radiosity[step * N];
+        double* cur_temp_out = &out->temperature_outdoor[(size_t)step * N];
+        double* cur_temp_in = &out->temperature_indoor[(size_t)step * N];
+        double* cur_flux_out = &out->heat_flux_outdoor[(size_t)step * N];
+        double* cur_flux_in = &out->heat_flux_indoor[(size_t)step * N];
+        double* cur_rad_flux = &out->radiant_heat_flux[(size_t)step * N];
+        double* cur_long_rad = &out->long_radiant_heat_flux[(size_t)step * N];
+        double* cur_radiosity = &out->radiosity[(size_t)step * N];
 
         for (int j = 0; j < N; ++j) {
             cur_temp_out[j] = 2.0 * temp_old[j] - temp_old_old[j];
@@ -190,36 +223,27 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                 double Ts_o_K2 = Ts_o_K * Ts_o_K;
                 double Ts_o_K4 = Ts_o_K2 * Ts_o_K2;
                 Ebs_o[j] = CTE_SIGMA * in->emissivity[j] * Ts_o_K4
-                         + in->sky_irradiance_eps[step * N + j]
-                         + in->ground_irradiance_eps[step * N + j];
+                         + in->sky_irradiance_eps[(size_t)step * N + j]
+                         + in->ground_irradiance_eps[(size_t)step * N + j];
             }
 
-            // J = F_inv * Ebs_o
+            // J = F_inv * Ebs_o  (producto escalar con 4 acumuladores)
             for (int i = 0; i < N; ++i) {
-                double sum_J = 0.0;
-                const double* row_ptr = &F_inv[i * N];
-                for (int j = 0; j < N; ++j) {
-                    sum_J += row_ptr[j] * Ebs_o[j];
-                }
+                const double sum_J = dot_unrolled4(&F_inv[(size_t)i * N], Ebs_o.data(), N);
                 J[i] = sum_J;
                 cur_radiosity[i] = sum_J;
             }
 
-            // FF_J = FF * J
+            // FF_J = FF * J  (producto escalar con 4 acumuladores)
             for (int i = 0; i < N; ++i) {
-                double sum_ff = 0.0;
-                const double* ff_row = &in->view_factor_matrix[i * N];
-                for (int j = 0; j < N; ++j) {
-                    sum_ff += ff_row[j] * J[j];
-                }
-                FF_J[i] = sum_ff;
+                FF_J[i] = dot_unrolled4(&in->view_factor_matrix[(size_t)i * N], J.data(), N);
             }
 
             for (int i = 0; i < N; ++i) {
                 // qrdl_o = -( J[i] * FF_row_sums[i] - FF_J[i] )
                 double qrdl = -(J[i] * FF_row_sums[i] - FF_J[i]);
                 cur_long_rad[i] = qrdl;
-                cur_rad_flux[i] = in->solar_global_irradiance[step * N + i] + qrdl;
+                cur_rad_flux[i] = in->solar_global_irradiance[(size_t)step * N + i] + qrdl;
             }
 
             // 4) Balance convectivo-radiativo y conducción CTF

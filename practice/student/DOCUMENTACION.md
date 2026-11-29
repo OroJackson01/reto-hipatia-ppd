@@ -504,3 +504,298 @@ En `practice/student/radiation_model.py` no se portaron los 7 archivos de `modul
    *Respuesta:* Existen celdas medianeras que se descartan en 0 segundos y celdas con cientos de obstáculos candidatos, además de la coexistencia de P-cores rápidos y E-cores lentos; la asignación estática dejaría hilos ociosos mientras otros siguen calculando.
 5. **¿Por qué es clave la factorización única en `reflected_irradiance`?**  
    *Respuesta:* La matriz $(I - \text{diag}(\rho) \cdot VF)$ es $N \times N$ e invariante en el tiempo. Factorizar o invertir una sola vez $O(N^3)$ permite reducir las 8.760 horas a multiplicaciones matriz-vector $O(N^2 \cdot T)$.
+
+---
+
+## 10. Bloque 4: Exploración en GPU y Viabilidad en NVIDIA RTX 3050 (`4_GPU_Cpp/`)
+
+### 10.1. Análisis de Viabilidad por Modelo en Arquitectura Ampere (RTX 3050, 8 GB)
+
+La tarjeta **NVIDIA RTX 3050 (8 GB GDDR6)** del clúster de laboratorio pertenece a la arquitectura **Ampere** de consumo (`GA106`/`GA107`), caracterizada por un rendimiento pico cercano a **~9 TFLOPS en simple precisión (FP32)** frente a una unidad **FP64 recortada en proporción 1:64** (~0,14 TFLOPS). Este perfil hardware determina qué ramas del DAG de Hipatia son viables en GPU:
+
+| Submodelo | Precisión | Patrón de Paralelismo | Viabilidad en RTX 3050 | Justificación Técnica |
+|---|---|---|---|---|
+| **`Hipatia Rad`** (`M · RHS`, Perez) | **FP32 (`float`)** | Masivo ($N \times T$ y $P \times T$) | **Óptima** | La propagación de irradiancia reflejada $O(N^2 \cdot T)$ y el modelo difuso de Perez operan en `float` sin dependencias entre celdas ni entre horas. En tamaños `medium`, `large` y `xlarge`, la densidad aritmética amortiza sobradamente la transferencia por el bus PCIe. |
+| **`Hipatia View`** (Visibilidad / Rayos) | **FP32 (`float`)** | Masivo ($N \times P$) | **Óptima** | El trazado de rayos y filtrado de obstáculos entre pares `(celda, parche)` es *embarrassingly parallel* en FP32, aunque requiere portar la estructura espacial BVH/malla a memoria plana de dispositivo. |
+| **`Hipatia Thermal`** | **FP64 (`double`)** | Bucle temporal secuencial ($T=8.761$) | **Descartada** | Presenta una dependencia temporal estricta (ventana CTF de 100 h) que impone $\approx 15.000$ sincronizaciones anuales host-device, además de exigir doble precisión FP64 (recortada a 1:64 en RTX 3050). |
+
+### 10.2. Implementación Portable con OpenMP Target Offloading
+
+Para garantizar que el código compile y supere **19/19 checks** tanto en portátiles Windows sin GPU dedicada como en los nodos con RTX 3050 del laboratorio, `practice/student/4_GPU_Cpp/src/rad_kernel.cpp` implementa descarga portable sobre el bucle $M \cdot RHS$ en FP32:
+
+- **Detección automática de dispositivo:** Consulta `omp_get_num_devices() > 0` en tiempo de ejecución. Si existe GPU disponible, transfiere `M_f32`, `rhs_f32` y `has_rad` con `#pragma omp target enter data`, ejecuta el kernel con `#pragma omp target teams distribute parallel for collapse(2) map(to:...) map(from:...)` y recupera `reflected_irradiance` con `#pragma omp target exit data`. Si no hay GPU (`0` dispositivos), realiza *fallback* automático a CPU multi-hilo OpenMP.
+- **Instrumentación separada (PCIe vs. Kernel):** Mide de forma independiente `t_pcie_s` (suma de transferencias Host $\rightarrow$ Device y Device $\rightarrow$ Host) y `t_kernel_s` (ejecución neta del kernel), accesibles desde C y Python mediante `hipatia_gpu_get_last_timings()`.
+
+### 10.3. Compilación y Validación de `4_GPU_Cpp`
+
+- **Compilación portable en Windows (MinGW-w64, `-O2` obligatorio):**
+  ```powershell
+  mingw32-make -C practice\student\4_GPU_Cpp
+  ```
+- **Compilación con descarga NVPTX en nodo de laboratorio con RTX 3050 (Linux/GCC o Clang con soporte `nvptx-none`):**
+  ```bash
+  g++ -O2 -fopenmp -foffload=nvptx-none -Wall -Wextra -std=c++17 -fPIC \
+      -Ipractice/student/4_GPU_Cpp/include \
+      practice/student/4_GPU_Cpp/src/*.cpp \
+      -shared -o practice/student/4_GPU_Cpp/libhipatia_native.so
+  ```
+- **Validación estricta (19/19 checks):**
+  ```powershell
+  $env:HIPATIA_IMPL="4_GPU_Cpp"
+  python -m practice.run_practice --problem-size base --sky-model isotropic
+  python -m practice.run_practice --problem-size base --sky-model anisotropic
+  ```
+
+---
+
+## 11. Bloque 5: Metodología Experimental y Benchmarks (`benchmarks/`)
+
+### 11.1. Rigor Metodológico y Métricas
+
+Con el fin de no distorsionar el análisis de escalabilidad, se separa estrictamente la mejora debida al cambio de lenguaje/compilador del paralelismo real:
+
+1. **Región cronometrada aislada:** Se carga `load_practice_inputs(...)` fuera del cronómetro y se mide únicamente `execute_models(inputs)` con `time.perf_counter()` (`t_total_s`) junto con el desglose por submodelo (`t_view_s`, `t_rad_s`, `t_thermal_s`), sin incluir E/S de disco ni `validate_results`.
+2. **Protocolo estadístico:** Cada configuración ejecuta **1 iteración de *warm-up* descartada** en un subproceso limpio (`HIPATIA_IMPL`, `OMP_NUM_THREADS`) seguida de repeticiones adaptativas:
+   - `base` y `medium`: **5 repeticiones** en todas las implementaciones.
+   - `large`: **3 repeticiones** en C++/OpenMP/MPI y **2 repeticiones** en Python.
+   - `xlarge`: **3 repeticiones** en C++/OpenMP/MPI y **1 repetición** en Python (omitible con `--skip-slow-python`).
+3. **Definición de métricas:**
+   - **Ganancia de Lenguaje:** $G_{\text{lang}} = T_{\text{Python}} / T_{\text{C++ 1 hilo}}$.
+   - **Speedup Paralelo real:** $S_N = T_{\text{C++ 1 hilo}} / T_{\text{C++ } N \text{ hilos}}$.
+   - **Eficiencia Paralela:** $E_N = S_N / N$.
+
+### 11.2. Comandos de Ejecución
+
+- **Suite local (`0_Secuencial_Python`, `1_Secuencial_Cpp`, `2_OpenMP_Cpp` de `1` a `os.cpu_count()` hilos):**
+  ```powershell
+  python benchmarks\scripts\run_benchmarks.py --suite local --sizes base medium large xlarge --sky-models isotropic anisotropic --overwrite
+  ```
+  *(Añadir `--skip-slow-python` para omitir `0_Secuencial_Python` en `xlarge`.)*
+- **Suite distribuida MPI en el clúster del laboratorio (`3_MPI_Cpp`):**
+  ```powershell
+  python benchmarks\scripts\run_benchmarks.py --suite mpi --mpi-ranks 1 2 4 --sizes base medium large xlarge --sky-models isotropic anisotropic
+  ```
+- **Generación de las 5 gráficas (300 DPI, PNG):**
+  ```powershell
+  python benchmarks\scripts\generate_plots.py
+  ```
+
+### 11.3. Esquema de Resultados y Gráficas Generadas
+
+- `benchmarks/results/raw_benchmarks.csv` (con *flush* tras cada fila): `timestamp, suite, impl, sky_model, problem_size, mpi_ranks, omp_threads, rep_id, t_total_s, t_view_s, t_rad_s, t_thermal_s`.
+- `benchmarks/results/summary_benchmarks.csv`: media, mediana, desviación estándar, mínimo, máximo, IQR, `language_gain`, `speedup_parallel` y `efficiency`.
+- Gráficas generadas en `benchmarks/plots/`:
+  1. `01_language_gain_bar.png`: Comparativa en escala logarítmica de tiempos y ganancia de lenguaje (`Python` vs `C++ 1h` vs `OpenMP máx. hilos`).
+  2. `02_amdahl_strong_scaling.png`: Escalabilidad fuerte (**Amdahl**) de $S_N$ y $E_N$ frente al número de hilos OpenMP y la línea ideal $S_N = N$.
+  3. `03_gustafson_size_scaling.png`: Escalabilidad por tamaño (**Gustafson**) de `base` a `xlarge`, señalando el punto de cruce (*crossover*) de `Thermal` ($N_{th} \geq 64$).
+  4. `04_boxplots_dispersion.png`: Diagramas de cajas y bigotes con la dispersión entre repeticiones.
+  5. `05_model_breakdown_stacked.png`: Desglose apilado por submodelo (`View`, `Rad`, `Thermal`) comparando modos `isotropic` y `anisotropic`.
+
+---
+
+## 12. Guía Rápida Manual: Compilación de DLLs y Validación (19/19 Checks) por Carpeta
+
+Esta guía reúne los comandos exactos para compilar manualmente `libhipatia_native.dll` en cada carpeta C++ y validar todas las implementaciones (`0_Secuencial_Python` a `4_GPU_Cpp`) desde terminal en Windows.
+
+### 12.1. Preparación de Entorno en Windows (PowerShell y CMD)
+
+Antes de compilar o ejecutar versiones nativas (`g++`, OpenMP, MS-MPI), añade las rutas de MinGW-w64 y Microsoft MPI al `PATH` de la sesión actual (en MSYS2 UCRT64/MinGW64 ajusta la ruta a `C:\msys64\ucrt64\bin` si procede):
+
+#### PowerShell
+```powershell
+# Verificar rutas disponibles y añadirlas al PATH de la sesión
+$env:PATH = "C:\mingw64\bin;C:\Program Files\Microsoft MPI\Bin;" + $env:PATH
+g++ --version
+mingw32-make --version
+mpiexec -help | Select-Object -First 3
+
+# (Opcional/Necesario para MPI multi-proceso en Windows) Iniciar el servicio de MS-MPI (como Administrador)
+net start msmpilaunchsvc
+```
+
+#### CMD (Símbolo del sistema)
+```cmd
+set PATH=C:\mingw64\bin;C:\Program Files\Microsoft MPI\Bin;%PATH%
+g++ --version
+mingw32-make --version
+mpiexec
+
+:: Iniciar servicio MS-MPI (ejecutar CMD como Administrador)
+net start msmpilaunchsvc
+```
+
+---
+
+### 12.2. Compilación Manual Carpeta por Carpeta (`libhipatia_native.dll`)
+
+> **Regla obligatoria:** Todas las compilaciones deben usar `-O2` (prohibido `-O3`, `-march=native` o `-ffast-math`) y dejar `libhipatia_native.dll` dentro de su propia carpeta.
+
+#### 1. `practice/student/1_Secuencial_Cpp/`
+* **Opción 1 — Comando directo `g++` (desde `practice\student\1_Secuencial_Cpp\`):**
+  ```powershell
+  cd practice\student\1_Secuencial_Cpp
+  g++ -O2 -Wall -Wextra -std=c++17 -fPIC -Iinclude -shared -static-libgcc -static-libstdc++ src\hipatia_lib.cpp src\rad_kernel.cpp src\thermal_kernel.cpp -o libhipatia_native.dll
+  ```
+  *Flags:* `-O2` (optimización estándar obligatoria), `-Wall -Wextra` (avisos estrictos), `-std=c++17`, `-Iinclude` (cabeceras locales), `-shared` (genera DLL), `-static-libgcc -static-libstdc++` (enlaza runtime C/C++ estáticamente para portabilidad sin OpenMP).
+
+* **Opción 2 — Con `Makefile` o `cmake` + `mingw32-make`:**
+  ```powershell
+  # Con Makefile (genera libhipatia_native.dll directamente en la carpeta)
+  cd practice\student\1_Secuencial_Cpp
+  mingw32-make clean; mingw32-make
+
+  # Con CMake (CMakeLists.txt configura RUNTIME_OUTPUT_DIRECTORY en la propia carpeta)
+  cmake -S . -B build -G "MinGW Makefiles"
+  cmake --build build
+  ```
+
+#### 2. `practice/student/2_OpenMP_Cpp/`
+* **Opción 1 — Comando directo `g++` (desde `practice\student\2_OpenMP_Cpp\`):**
+  ```powershell
+  cd practice\student\2_OpenMP_Cpp
+  g++ -O2 -fopenmp -Wall -Wextra -std=c++17 -fPIC -Iinclude -shared src\hipatia_lib.cpp src\rad_kernel.cpp src\thermal_kernel.cpp -o libhipatia_native.dll
+  ```
+  *Flags:* Añade `-fopenmp` tanto en compilación como en enlazado para habilitar las directivas OpenMP y enlazar `libgomp`.
+
+* **Opción 2 — Con `Makefile` o `cmake` + `mingw32-make`:**
+  ```powershell
+  # Con Makefile (genera libhipatia_native.dll directamente en la carpeta)
+  cd practice\student\2_OpenMP_Cpp
+  mingw32-make clean; mingw32-make
+
+  # Con CMake (copia la DLL desde build\ a la raíz de la carpeta)
+  cmake -S . -B build -G "MinGW Makefiles"
+  cmake --build build
+  copy build\libhipatia_native.dll .
+  ```
+
+#### 3. `practice/student/3_MPI_Cpp/`
+* **Opción 1 — Comando directo `g++` (desde `practice\student\3_MPI_Cpp\`):**
+  ```powershell
+  cd practice\student\3_MPI_Cpp
+  g++ -O2 -fopenmp -Wall -Wextra -std=c++17 -fPIC -Iinclude -I"C:/Program Files (x86)/Microsoft SDKs/MPI/Include" -shared src\hipatia_lib.cpp src\rad_kernel.cpp src\thermal_kernel.cpp "C:/Program Files (x86)/Microsoft SDKs/MPI/Lib/x64/msmpi.lib" -o libhipatia_native.dll
+  ```
+  *Flags:* `-I"C:/Program Files (x86)/Microsoft SDKs/MPI/Include"` aporta `mpi.h`; `"C:/Program Files (x86)/Microsoft SDKs/MPI/Lib/x64/msmpi.lib"` enlaza la librería de importación de MS-MPI x64 junto con `-fopenmp` para el modo híbrido MPI + OpenMP.
+
+* **Opción 2 — Con `Makefile` o `cmake` + `mingw32-make`:**
+  ```powershell
+  # Con Makefile (genera libhipatia_native.dll directamente en la carpeta)
+  cd practice\student\3_MPI_Cpp
+  mingw32-make clean; mingw32-make
+
+  # Con CMake (CMakeLists.txt configura RUNTIME_OUTPUT_DIRECTORY en la propia carpeta)
+  cmake -S . -B build -G "MinGW Makefiles"
+  cmake --build build
+  ```
+
+#### 4. `practice/student/4_GPU_Cpp/`
+* **Opción 1 — Comando directo `g++` (desde `practice\student\4_GPU_Cpp\`):**
+  ```powershell
+  cd practice\student\4_GPU_Cpp
+  g++ -O2 -fopenmp -Wall -Wextra -std=c++17 -fPIC -Iinclude -shared src\hipatia_lib.cpp src\rad_kernel.cpp src\thermal_kernel.cpp -o libhipatia_native.dll
+  ```
+  *Flags:* `-O2 -fopenmp -Wall -Wextra -std=c++17` compila el código portable con `#pragma omp target` y fallback automático en CPU cuando `omp_get_num_devices() == 0`. *(En nodos Linux con GPU NVIDIA RTX 3050 y toolchain NVPTX, añadir `-foffload=nvptx-none` y generar `libhipatia_native.so`.)*
+
+* **Opción 2 — Con `Makefile` o `cmake` + `mingw32-make`:**
+  ```powershell
+  # Con Makefile (genera libhipatia_native.dll directamente en la carpeta)
+  cd practice\student\4_GPU_Cpp
+  mingw32-make clean; mingw32-make
+
+  # Con CMake (copia la DLL desde build\ a la raíz de la carpeta)
+  cmake -S . -B build -G "MinGW Makefiles"
+  cmake --build build
+  copy build\libhipatia_native.dll .
+  ```
+
+---
+
+### 12.3. Validación Manual Paso a Paso (`python -m practice.run_practice`)
+
+Los adaptadores `practice/student/radiation_model.py` y `practice/student/thermal_model.py` seleccionan la implementación mediante la variable de entorno **`HIPATIA_IMPL`** (por defecto `3_MPI_Cpp`). Todos los comandos deben ejecutarse desde la raíz del proyecto (`Reto_Final\`).
+
+#### Selección de implementación en PowerShell vs. CMD
+
+| Implementación | PowerShell | CMD |
+|---|---|---|
+| `0_Secuencial_Python` (sin DLL) | `$env:HIPATIA_IMPL="0_Secuencial_Python"` | `set HIPATIA_IMPL=0_Secuencial_Python` |
+| `1_Secuencial_Cpp` | `$env:HIPATIA_IMPL="1_Secuencial_Cpp"` | `set HIPATIA_IMPL=1_Secuencial_Cpp` |
+| `2_OpenMP_Cpp` | `$env:HIPATIA_IMPL="2_OpenMP_Cpp"; $env:OMP_NUM_THREADS="8"` | `set HIPATIA_IMPL=2_OpenMP_Cpp && set OMP_NUM_THREADS=8` |
+| `3_MPI_Cpp` | `$env:HIPATIA_IMPL="3_MPI_Cpp"; $env:OMP_NUM_THREADS="4"` | `set HIPATIA_IMPL=3_MPI_Cpp && set OMP_NUM_THREADS=4` |
+| `4_GPU_Cpp` | `$env:HIPATIA_IMPL="4_GPU_Cpp"` | `set HIPATIA_IMPL=4_GPU_Cpp` |
+
+#### Comandos de validación por versión
+
+1. **`0_Secuencial_Python` (referencia pura en Python):**
+   ```powershell
+   $env:HIPATIA_IMPL="0_Secuencial_Python"
+   python -m practice.run_practice
+   python -m practice.run_practice --sky-model anisotropic
+   python -m practice.run_practice --sky-model anisotropic --problem-size medium
+   ```
+
+2. **`1_Secuencial_Cpp`:**
+   ```powershell
+   $env:HIPATIA_IMPL="1_Secuencial_Cpp"
+   python -m practice.run_practice
+   python -m practice.run_practice --sky-model anisotropic
+   python -m practice.run_practice --sky-model anisotropic --problem-size medium
+   ```
+
+3. **`2_OpenMP_Cpp` (ajustando `OMP_NUM_THREADS`):**
+   ```powershell
+   $env:HIPATIA_IMPL="2_OpenMP_Cpp"
+   $env:OMP_NUM_THREADS="8"
+   python -m practice.run_practice
+   python -m practice.run_practice --sky-model anisotropic
+   python -m practice.run_practice --sky-model anisotropic --problem-size medium
+   # Escalado adicional: --problem-size large | --problem-size xlarge
+   ```
+
+4. **`3_MPI_Cpp` (ejecución distribuida con `mpiexec`):**
+   ```powershell
+   $env:HIPATIA_IMPL="3_MPI_Cpp"
+   $env:OMP_NUM_THREADS="4"
+   mpiexec -n 2 python -m practice.run_practice
+   mpiexec -n 2 python -m practice.run_practice --sky-model anisotropic
+   mpiexec -n 4 python -m practice.run_practice --sky-model anisotropic --problem-size medium
+   # Escalado adicional: --problem-size large | --problem-size xlarge
+   ```
+   *(En CMD, sustituir `$env:VAR="valor"` por `set VAR=valor` antes de invocar `mpiexec` o `python`.)*
+
+5. **`4_GPU_Cpp` (OpenMP Target Offloading / fallback CPU):**
+   ```powershell
+   $env:HIPATIA_IMPL="4_GPU_Cpp"
+   python -m practice.run_practice
+   python -m practice.run_practice --sky-model anisotropic
+   python -m practice.run_practice --sky-model anisotropic --problem-size medium
+   ```
+
+#### Criterio de aceptación en consola (`19/19 checks OK`)
+
+La validación es correcta únicamente cuando los **19 checks** muestran `[OK   ]` y el resumen final imprime:
+
+```text
+VALIDACIÓN
+  [OK   ] geometry.view_factors: ... (error máximo: <= 1.000e-04)
+  [OK   ] geometry.transmissivity: ...
+  [OK   ] geometry.details: ...
+  [OK   ] radiation.global_irradiance: ... (atol=1.0e-04, rtol=1.0e-06)
+  [OK   ] radiation.components: ... (atol=1.0e-04, rtol=1.0e-06)
+  [OK   ] radiation.metrics: ...
+  [OK   ] radiation.global_sum: ...
+  [OK   ] radiation.energy_balance: ...
+  [OK   ] radiation.energy_consistency: ...
+  [OK   ] thermal.surface_temperature_indoor: ... (error máximo ~1e-12)
+  [OK   ] thermal.surface_temperature_outdoor: ... (error máximo ~1e-13)
+  [OK   ] thermal.surface_heat_flux_indoor: ... (error máximo ~1e-12)
+  [OK   ] thermal.surface_heat_flux_outdoor: ... (error máximo ~1e-12)
+  [OK   ] thermal.surface_radiant_heat_flux: ... (error máximo ~1e-12)
+  [OK   ] thermal.surface_long_radiant_heat_flux: ... (error máximo ~1e-12)
+  [OK   ] thermal.surface_radiosity: ... (error máximo ~1e-12)
+  [OK   ] thermal.number_iterations: ... (error máximo: 0.000e+00)
+  [OK   ] thermal.convergence_indoor: ... (error máximo: 0.000e+00)
+  [OK   ] thermal.convergence_outdoor: ... (error máximo: 0.000e+00)
+
+RESULTADO GLOBAL: CORRECTO
+```
