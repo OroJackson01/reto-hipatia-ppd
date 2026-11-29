@@ -799,3 +799,88 @@ VALIDACIÓN
 
 RESULTADO GLOBAL: CORRECTO
 ```
+
+
+### Actualización para Sección 2 (`2.2` y `2.3`): Optimización de Localidad de Caché y Vectorización bajo `-O2`
+
+#### 2.2. Portabilidad y Optimización de Hipatia Thermal (`1_Secuencial_Cpp/src/thermal_kernel.cpp`)
+- **Inversión única Gauss-Jordan $O(N_{th}^3)$ con recorte triangular (`k = col`)**: La matriz $F = FF \cdot \text{diag}(\varepsilon - 1) + I$ es invariante en el tiempo. Se precalcula e invierte una única vez al inicio mediante Gauss-Jordan con pivoteo parcial en `double` (FP64), comenzando la normalización y eliminación en `k = col` (ahorro del ~25 % de operaciones al evitar columnas nulas inferiores).
+- **Inversión de bucles en la convolución histórica CTF**: El bucle de memoria térmica se reordenó poniendo el índice temporal pasado `k` (`0..h`) en el exterior y el índice espacial `j` (`0..N`) en el interior. De este modo, los 8 vectores planos de coeficientes (`coeff_*_ctf_flip`) y de estado (`temperature_*`, `heat_flux_*`) se leen con *stride-1* contiguo en caché L1/L2, habilitando la auto-vectorización SIMD bajo `-O2` sin alterar el orden de suma por celda (error máximo $\sim 10^{-12}$).
+- **Desenrollado $\times 4$ en productos matriz-vector**: Los productos $J = F^{-1} \cdot Ebs_o$ y $FF_J = FF \cdot J$ emplean 4 acumuladores independientes (`s0..s3`) para ocultar la latencia de suma en coma flotante FP64.
+
+#### 2.3. Portabilidad y Optimización de Hipatia Rad (`1_Secuencial_Cpp/src/rad_kernel.cpp`)
+- **Diagnóstico frente al baseline de Python (OpenBLAS/LAPACK)**: El análisis por submodelo demostró que `0_Secuencial_Python` delega `np.linalg.inv` y `@` en librerías C/Fortran vectorizadas (OpenBLAS con AVX2/FMA), mientras que un producto escalar estándar en C++ (`sum += m[k] * rhs[k]`) bajo `-O2` (sin `-ffast-math` ni `-march=native`) queda limitado por la dependencia de latencia en coma flotante al no poder reordenar sumas IEEE-754.
+- **Compactación diurna + bucle SAXPY desenrollado $\times 4$**:
+  1. Se filtran previamente las columnas horarias con radiación estrictamente nula (`r > 0.0f`, horas nocturnas), compactando únicamente las `T_day` ($\approx 4.380$) horas activas en un buffer contiguo `rhs_day[N * T_day]` en simple precisión (`float`).
+  2. Se invierte el orden de bucles (`i` exterior $\rightarrow$ `k` desenrollado de 4 en 4 $\rightarrow$ `td` en el interior) para ejecutar operaciones **SAXPY** vectorizables bajo `-O2` con acceso contiguo *stride-1*:
+     ```cpp
+     out_i[td] += m0 * r0[td] + m1 * r1[td] + m2 * r2[td] + m3 * r3[td];
+     ```
+- **Precisión mixta controlada (FP32 en memoria / FP64 en acumulación)**: `M` y `rhs_day` se almacenan en `float` para reducir a la mitad el ancho de banda de memoria, pero el vector acumulador por fila `out_i` se mantiene en `double` (`std::vector<double>`) antes del cast final a `float`. Esto elimina la deriva de redondeo de 5 ULPs (`3.052e-04 > atol=1.0e-04`) al escalar de `base` ($N=1.416$) a `medium` ($N=2.832$) en modo anisótropo, superando **19/19 checks** en todos los tamaños.
+
+---
+
+### Actualización para Sección 3 (`3.2`, `3.3` y `3.6`): Refinamiento OpenMP (`2_OpenMP_Cpp/`)
+
+#### 3.2. Fusión de Barreras y Umbral Configurable `HIPATIA_THERMAL_OMP_MIN_N`
+- **Reducción de barreras por iteración (de ~9 a ~5)**: Dentro del bucle iterativo de punto fijo de `thermal_kernel.cpp`, se fusionaron los bucles espaciales independientes (`FF_J`, `qrdl`, balance convectivo-radiativo CTF, error relativo y actualización de `old_*_iter`), reduciendo casi a la mitad las sincronizaciones anuales (~600.000 barreras) manteniendo equivalencia bit a bit.
+- **Calibración experimental del punto de cruce (`HIPATIA_THERMAL_OMP_MIN_N=512`)**:
+  - En tamaño `base` ($N_{th} = 61$), forzar OpenMP penalizaba `Thermal` de `0,084 s` a `~0,80 s`.
+  - En tamaño `medium` ($N_{th} = 305$), con umbral `128`, `Thermal` seguía degradándose de `1,58 s` (1 hilo) a `6,14 s` (8 hilos) debido a la sobrecarga de sincronización y la contención de hilos/caché con `Hipatia View` ejecutándose concurrentemente.
+  - Se parametrizó el umbral mediante la variable de entorno **`HIPATIA_THERMAL_OMP_MIN_N`** (valor por defecto **`512`**), manteniendo `Thermal` secuencial en `base` (`~0,12 s`) y `medium` (`~1,56 s`) y activando OpenMP en `large` ($N_{th} = 1.220$) y `xlarge` ($N_{th} = 3.050$). Fijando `HIPATIA_THERMAL_OMP_MIN_N=0` se puede forzar el modo paralelo en `base`/`medium` para demostrar experimentalmente la penalización por barreras.
+
+#### 3.3. Estrategia OpenMP en `rad_kernel.cpp`
+- **Inversión Gauss-Jordan en región paralela única**: Se abre `#pragma omp parallel if(n >= 512)` una sola vez fuera del bucle `col` (con `#pragma omp single` para pivoteo/normalización y `#pragma omp for schedule(static)` para la eliminación por filas), evitando crear $N$ regiones paralelas seguidas.
+- **Reparto dinámico en $M = VF \cdot A^{-1}$**: Se aplica `schedule(dynamic, 16)` para compensar el desbalanceo producido al saltar entradas nulas de `VF` (`|vf| > 1e-12`).
+- **SAXPY paralelo con acumuladores privados por hilo**: `#pragma omp parallel for schedule(static)` sobre las filas `i`, declarando el vector `std::vector<double> out_i(T_day, 0.0)` privado dentro de la región paralela y reutilizándolo entre iteraciones mediante `std::fill` (cero asignaciones dinámicas internas).
+
+---
+
+### Actualización para Sección 4 (`4.1`): Hibridación MPI + OpenMP Orientada a Minimizar Red (`3_MPI_Cpp/`)
+
+- **Descomposición espacial por bloques contiguos (`[i_start, i_end)`)**:
+  - En `rad_kernel.cpp`, cada rango MPI calcula únicamente sus `local_N` filas de $M = VF \cdot A^{-1}$ y ejecuta el bucle SAXPY $\times 4$ paralelizado con OpenMP sobre su subbloque, realizando **un único `MPI_Allgatherv` final** (`MPI_FLOAT`) para distribuir la matriz completa `N x T` a todos los rangos.
+  - En `thermal_kernel.cpp`, cada rango mantiene localmente su franja de celdas durante los $T = 8.761$ pasos horarios (aprovechando que la convolución CTF es local a cada celda), sincronizando en cada iteración únicamente los vectores de tamaño $N$ (`Ebs_o`, `J` vía `MPI_Allgatherv`) y la convergencia global (`MPI_Allreduce` con `MPI_LAND`), y realizando **un único `MPI_Allgatherv` al finalizar el año** para reconstruir los 7 arrays de salida `[T][N]`.
+- **Contención en nodo único vs. clúster distribuido**: Al ejecutar `mpiexec -n 2` o `-n 4` en un mismo equipo portátil, `Hipatia View` (Python) se instancia en cada rango compitiendo por los mismos núcleos físicos (`View` pasa de `1,77 s` a `5,03 s` con 4 rangos). Por ello, la suite `--suite mpi` debe evaluarse distribuida entre los 4 nodos independientes del laboratorio.
+
+---
+
+### Actualización para Sección 10.3 y 12.2.4: Compilación Portable de `4_GPU_Cpp` en Windows (`-foffload=disable`)
+
+- Con MinGW-w64 GCC 14.2 en Windows (sin toolchain CUDA/NVPTX instalada), la compilación de `#pragma omp target` falla en tiempo de enlazado con `lto-wrapper.exe: could not find accel/nvptx-none/mkoffload`.
+- Se incorporó **`-foffload=disable`** en `CXXFLAGS` y `LDFLAGS` de `practice/student/4_GPU_Cpp/Makefile` y `CMakeLists.txt`, permitiendo compilar `libhipatia_native.dll` en Windows con ejecución multihilo CPU automática y manteniendo la compatibilidad directa con `-foffload=nvptx-none` en los nodos Linux con NVIDIA RTX 3050.
+
+---
+
+### Actualización para Sección 11.4 y 11.5: Resultados Experimentales Reales y Registro de Decisiones con IA
+
+#### 11.4. Tabla de Resultados Experimentales Medidos (Medianas, Suite Local)
+
+Mediciones ejecutadas en portátil Windows 11 (8 hilos lógicos, compilación estricta `-O2`, 1 *warm-up* + 3 repeticiones, umbral `HIPATIA_THERMAL_OMP_MIN_N=512`):
+
+| Escenario (`size` / `sky`) | Implementación | Hilos | `View` (s) | `Rad` (s) | `Thermal` (s) | **Total (s)** | Ganancia / Speedup clave |
+|---|---|---:|---:|---:|---:|---:|---|
+| `base` / `isotropic` | `0_Secuencial_Python` | 1 | 1,693 | 2,349 | 1,830 | **5,873** | Baseline referencia |
+| `base` / `isotropic` | `1_Secuencial_Cpp` | 1 | 1,688 | 4,710 | **0,083** | **6,481** | **22,05×** ganancia lenguaje en `Thermal` |
+| `base` / `isotropic` | `2_OpenMP_Cpp` | 1 | 1,702 | 4,733 | 0,124 | **6,564** | Baseline paralelo 1H |
+| `base` / `isotropic` | `2_OpenMP_Cpp` | 2 | 1,696 | 3,078 | 0,123 | **4,902** | $S_2 = 1,54\times$ en `Rad` |
+| `base` / `isotropic` | `2_OpenMP_Cpp` | 4 | 1,705 | 2,368 | 0,122 | **4,187** | $S_4 = 2,00\times$ en `Rad` |
+| `base` / `isotropic` | `2_OpenMP_Cpp` | 8 | 1,710 | **2,108** | **0,125** | **3,944** | **$S_8 = 2,25\times$ en `Rad` (1,49× más rápido que Python)** |
+| `base` / `anisotropic` | `0_Secuencial_Python` | 1 | 1,708 | 5,247 | 1,827 | **8,783** | Baseline anisótropo |
+| `base` / `anisotropic` | `1_Secuencial_Cpp` | 1 | 1,769 | 8,335 | **0,085** | **10,179** | **21,49×** ganancia lenguaje en `Thermal` |
+| `base` / `anisotropic` | `2_OpenMP_Cpp` | 8 | 1,747 | **4,628** | **0,130** | **6,510** | **$S_8 = 1,66\times$ en `Rad` (1,35× más rápido que Python)** |
+| `medium` / `isotropic` | `0_Secuencial_Python` | 1 | 5,099 | 7,179 | 2,432 | **14,684** | Baseline `medium` (OpenBLAS multihilo) |
+| `medium` / `isotropic` | `1_Secuencial_Cpp` | 1 | 5,159 | 21,615 | **1,482** | **28,394** | **1,64×** ganancia lenguaje en `Thermal` |
+| `medium` / `isotropic` | `2_OpenMP_Cpp` | 1 | 5,408 | 20,907 | 1,656 | **28,402** | Baseline paralelo `medium` |
+| `medium` / `isotropic` | `2_OpenMP_Cpp` | 2 | 5,148 | 14,246 | 1,577 | **20,976** | $S_2 = 1,47\times$ en `Rad` |
+| `medium` / `isotropic` | `2_OpenMP_Cpp` | 4 | 5,193 | 11,220 | 1,565 | **18,037** | $S_4 = 1,86\times$ en `Rad` |
+| `medium` / `isotropic` | `2_OpenMP_Cpp` | 8 | 5,184 | **10,814** | **1,561** | **17,549** | **$S_8 = 1,93\times$ en `Rad` ($1,97\times$ en mejor rep.)** |
+
+#### 11.5. Control de Anomalías Experimentales y Supervisión de IA (Bloque 5)
+- **Sobresuscripción OpenBLAS vs. OpenMP**: Al ejecutar `Hipatia View` (Python/NumPy) en paralelo con OpenMP a 16–20 hilos, OpenBLAS compite por los mismos núcleos lógicos provocando contención (`View` pasa de `2,1 s` a `8,8 s`). Se mitiga fijando `OPENBLAS_NUM_THREADS=1` y `MKL_NUM_THREADS=1` en el entorno del subproceso cuando `OMP_NUM_THREADS > 1`.
+- **Estrangulamiento térmico (*Thermal Throttling*) y suspensiones del SO**: En baterías largas sobre portátil se observó degradación progresiva entre repeticiones consecutivas y un evento aislado de suspensión del SO (`1083,09 s` en `medium anisotropic`), lo que justifica el uso de la **mediana** e **IQR** y el filtrado de anomalías de sistema en `raw_benchmarks.csv`.
+- **Auditoría de propuestas de IA**:
+  - Se rechazó explícitamente la sugerencia de activar `-ffast-math` para cumplir la directiva docente de compilación (`-O2`), resolviendo la vectorización mediante transformación algorítmica a **SAXPY**.
+  - Se corrigió el fallo de precisión FP32 en `medium anisotropic` (`3.052e-04`) manteniendo el acumulador de filas en `double` sin perder ancho de banda en memoria.
+  - Se recalibró el umbral de *crossover* térmico de `64` $\rightarrow$ `128` $\rightarrow$ `512` tras medir experimentalmente la penalización por barreras en $N_{th} = 305$.
+  - 
