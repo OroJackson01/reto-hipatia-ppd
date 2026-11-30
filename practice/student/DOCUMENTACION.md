@@ -883,4 +883,253 @@ Mediciones ejecutadas en portátil Windows 11 (8 hilos lógicos, compilación es
   - Se rechazó explícitamente la sugerencia de activar `-ffast-math` para cumplir la directiva docente de compilación (`-O2`), resolviendo la vectorización mediante transformación algorítmica a **SAXPY**.
   - Se corrigió el fallo de precisión FP32 en `medium anisotropic` (`3.052e-04`) manteniendo el acumulador de filas en `double` sin perder ancho de banda en memoria.
   - Se recalibró el umbral de *crossover* térmico de `64` $\rightarrow$ `128` $\rightarrow$ `512` tras medir experimentalmente la penalización por barreras en $N_{th} = 305$.
-  - 
+  
+
+  ---
+
+## 13. Decisiones de Diseño: Priorización de Kernels (Análisis Coste-Beneficio de `Hipatia View`)
+
+Durante la planificación de la migración a C++17 se evaluó la posibilidad de portar también el modelo geométrico (`practice/student/geometry_model.py` $\rightarrow$ `modules/hipatia_view/`). Tras analizar su arquitectura y los perfiles de ejecución reales, se tomó la decisión fundamentada de **mantener `Hipatia View` en Python** y concentrar el esfuerzo de ingeniería en `Hipatia Rad` e `Hipatia Thermal`:
+
+1. **Complejidad de estructuras irregulares y mutación *in-place*:**
+   A diferencia de `Rad` y `Thermal` (que operan sobre matrices densas rectangulares `N × N` y `N × T` mapeables directamente a punteros contiguos `float*`/`double*`), `run_hipatia_view` muta *in-place* decenas de atributos internos, listas de adyacencia y diccionarios anidados sobre el objeto `district` a lo largo de 7 submódulos geométricos (`create_patches`, `prepare_cells`, `obstacles_precalculation`, `ray_tracing`, `weights`, `view_factors`). Portar esta estructura a C++ introduce un riesgo elevado de regresiones en `geometry.details` y `geometry.view_factors` (`atol = 1e-4`) con un coste de desarrollo muy superior al de los kernels matriciales.
+2. **Impacto real por perfilado y Ley de Amdahl:**
+   - En Python, el filtrado geométrico previo en `obstacles_precalculation.py` ya descarta más del **97 %** de los pares `(celda_origen, celda_obstáculo)` mediante operaciones vectorizadas en NumPy antes de ejecutar el trazado de rayos.
+   - En tamaño `base` ($N=1.416$), `View` tarda únicamente `~1,70 s` y se solapa en paralelo con `Thermal` (`0,12 s`) mediante `ThreadPoolExecutor`, permitiendo que `2_OpenMP_Cpp` (8 hilos) supere ya en tiempo global a la referencia Python (`3,94 s` frente a `5,87 s`).
+   - Al escalar a `medium` ($N=2.832$), `large` ($N=5.664$) y `xlarge` ($N=11.328$), el coste asintótico está dominado por la propagación radiativa $O(N^2 \cdot T)$ y la inversión $O(N^3)$ de `Rad` (`10,8 s – 23,1 s` en `medium`) y el balance térmico $O(N_{th}^2 \cdot T)$, reduciendo progresivamente el peso relativo de `View` en el tiempo total.
+3. **Estrategia de optimización focalizada (Split quirúrgico):**
+   Siguiendo el principio de atacar exclusivamente los cuellos de botella dominantes (como se hizo en `Rad` al portar únicamente `reflected_irradiance` y `diffuse_isotropic`), se priorizó maximizar la localidad de caché (SAXPY $\times 4$), el escalado intra-nodo OpenMP, la distribución híbrida MS-MPI (`3_MPI_Cpp`) y la aceleración en GPU (`4_GPU_Cpp`) sobre los núcleos de mayor carga aritmética.
+
+
+   ---
+
+## Revisión de la versión híbrida MPI + OpenMP (`3_MPI_Cpp`) — 30/11/2026
+
+> Resumen de la auditoría de `rad_kernel.cpp` y `thermal_kernel.cpp`, los parches aplicados, la
+> reescritura del `Makefile`, los errores que fueron apareciendo al compilar en Windows y lo que
+> queda pendiente de comprobar.
+
+### 1. Punto de partida
+
+- Los kernels híbridos MPI + OpenMP los generó un compañero a partir de la versión OpenMP ya
+  optimizada (`2_OpenMP_Cpp`). Solo se habían probado contra un `mpi.h` mínimo de prueba: **no se
+  habían enlazado con MS-MPI real ni ejecutado con `mpiexec`**.
+- Se pidió auditar ambos archivos buscando deadlocks, condiciones de carrera, errores de
+  indexación con `N % world_size != 0`, regresiones de rendimiento e incumplimientos de contrato,
+  revisando seis puntos concretos (barreras con `MPI_THREAD_FUNNELED`, `MPI_IN_PLACE` y
+  traspuestas, ciclo de vida de MPI en una DLL, conservación de optimizaciones, determinismo y
+  warnings con `-O2 -fopenmp -Wall -Wextra -std=c++17`).
+- Arquitectura: cada rango calcula un bloque contiguo de filas/celdas (`make_partition`, el resto
+  `N % ws` se reparte entre los primeros rangos), y los resultados se ensamblan con
+  `MPI_Allgatherv` + `MPI_IN_PLACE`. Todos los rangos terminan con los resultados completos.
+
+### 2. Cómo se verificó
+
+No bastó con leer el código: se montó un entorno de prueba en el sandbox.
+
+| Elemento | Detalle |
+|---|---|
+| MPI usado | **MPICH 4.2.0** (Ubuntu 24.04), no MS-MPI |
+| Compilador | g++ 13.3 con `-O2 -fopenmp -Wall -Wextra -std=c++17` |
+| Máquina | 1 solo núcleo (sirve para corrección, **no para medir rendimiento**) |
+| Cabeceras | `rad_kernel.h` y `thermal_kernel.h` **inferidas** a partir de los campos usados en el código (no eran las reales) |
+| Driver | Genera entradas sintéticas deterministas en todos los rangos y calcula un hash FNV de todas las salidas |
+
+Resultados:
+
+- **Warnings:** 0 con y sin `-fopenmp`. (Con `-Wconversion -Wsign-conversion` salen decenas de
+  avisos: 46 en thermal y 28 en rad, pero esos flags no están en el proyecto.)
+- **Determinismo:** con `N=37, T=60`, los hashes de `diffuse`, `unoccluded`, `reflected`, las 7
+  salidas de `thermal`, `number_iterations` y `convergence_*` son **idénticos bit a bit** con
+  1, 2, 3, 5 y 7 rangos, con `OMP_NUM_THREADS` 1 y 4, y con `HIPATIA_THERMAL_OMP_MIN_N` por defecto
+  y a 0. Todos los rangos coinciden entre sí.
+- **`world_size > N`:** `N=4` con 7 rangos y `N=1` con 3 y 7 rangos (varios rangos con
+  `local_N == 0`) coinciden con el resultado de 1 rango.
+- **Agotar iteraciones del punto fijo:** en una copia del código original con
+  `MAX_FIXED_POINT_ITERS = 2`, los resultados y `conv=0/60` son idénticos con 1, 2, 3 y 5 rangos
+  (ruta de `cf`/`gf` y `Allreduce` final de convergencia). Esta prueba se hizo sobre el código
+  original, no sobre la versión parcheada.
+
+**Limitaciones:** no es MS-MPI, no hay medición de rendimiento y el problema del *loader lock*
+(punto 3 de abajo) solo existe en Windows con una DLL, así que ahí el análisis se basa en cómo
+funciona Windows, no en haberlo reproducido.
+
+### 3. Conclusiones de la auditoría
+
+**Veredicto:** sin bugs bloqueantes en deadlocks, barreras ni indexación. Los dos archivos podían
+enlazarse con MS-MPI. Había un riesgo alto de ciclo de vida y una regresión de rendimiento.
+
+#### Puntos que estaban correctos
+
+1. **Barreras con `omp master`.** Todas las llamadas MPI dentro de `omp master` tienen barrera
+   antes y después:
+
+   | Colectiva | Barrera antes | Barrera después |
+   |---|---|---|
+   | `Allgatherv` de `Ebs_o` | implícita del `omp for` anterior (sin `nowait`) | `omp barrier` |
+   | `Allgatherv` de `J` | implícita del `omp for` de `J` | `omp barrier` |
+   | `Allreduce` de convergencia | `omp barrier` tras el `atomic write` | `omp barrier` |
+
+   Con `par == false` el equipo es de 1 hilo y las barreras son triviales. `par` puede diferir
+   entre rangos sin riesgo porque el número de colectivas por iteración es el mismo. No hay early
+   return dentro de la región paralela, y los `-1`, `-2`, `-3` son uniformes entre rangos. Los
+   rangos con `local_N == 0` siguen llamando a todas las colectivas con contador 0.
+2. **Indexación.** `counts[r] = cnt[r]*mult`, `displs[r] = start[r]*mult`, y `MPI_IN_PLACE`
+   apunta a `buffer + displs[rank]`. La reordenación final de `thermal`
+   `[T][local_N] → [local_N][T] → Allgatherv → [N][T] → [T][N]` es correcta, incluso con
+   `local_N == 0`.
+3. **Optimizaciones conservadas** (no se tenía el código base de `2_OpenMP_Cpp` para un diff
+   automático; se comprobó que cada una sigue presente y correcta):
+   - `rad`: Gauss-Jordan con `k = col`, compactación de horas diurnas (`r > 0.0`), SAXPY ×4,
+     acumulador `std::vector<double> out_i(T_day, 0.0)` privado por hilo con un único cast a
+     `float`.
+   - `thermal`: Gauss-Jordan con `k = col`, `k` fuera y `j` dentro en la convolución CTF, bucles
+     fusionados en el punto fijo, umbral `HIPATIA_THERMAL_OMP_MIN_N` (512) sobre `local_N`.
+4. **Determinismo.** Cada fila de `J` y `FF_J` la calcula un único rango con el mismo orden de
+   suma, así que el resultado no depende del número de rangos. El criterio de convergencia es un
+   AND de ANDs, equivalente al AND global.
+5. **Tamaños hardcodeados.** `1416`, `2282` y `61` no aparecen (solo en un comentario).
+
+#### Hallazgos
+
+| Gravedad | Dónde | Hallazgo |
+|---|---|---|
+| **CRÍTICO** | `ensure_mpi_initialized` en ambos kernels | `std::atexit(MPI_Finalize)` dentro de una DLL se ejecuta en `DLL_PROCESS_DETACH` con el loader lock tomado. `MPI_Finalize` es colectiva y necesita red; lo esperable es un cuelgue o fallo al salir. Sin ningún `MPI_Finalize`, mpiexec suele marcar el job como abortado. Solución: finalizar explícitamente desde Python. |
+| MODERADO | `thermal`, bloque 1 | Se calculaban solo las filas locales de `F` y luego se ensamblaba con un `Allgatherv` de N² doubles (~74 MB con N=3050). Calcular `F` completa en cada rango es O(N²) y más barato. (Razonado por tamaños; no medido por tener 1 núcleo.) |
+| MODERADO | rad y thermal | Sobresuscripción: cada rango lanza `OMP_NUM_THREADS` hilos e invierte la matriz completa (O(N³)) en solitario, así que el tiempo total tiende a no mejorar con `ws`. |
+| MENOR | todos los `Allgatherv` | `MPI_IN_PLACE` con `0, MPI_DATATYPE_NULL`: válido por el estándar, no comprobado en MS-MPI. Se cambió por `counts[rank]` y el tipo real. |
+| MENOR | 3 unidades de traducción | Código MPI duplicado (`ensure_mpi_initialized`, `Partition`, `make_gather_layout`). |
+| MENOR | `rad` | `A` seguía viva durante todo el cálculo tras invertir; se libera. |
+| MENOR | contrato | Todos los rangos deben llamar a los kernels con las mismas entradas y en el mismo orden, reservar los buffers de salida completos y llamar siempre desde el mismo hilo (requisito de `MPI_THREAD_FUNNELED`). |
+
+### 4. Cambios aplicados
+
+#### 4.1 `hipatia_mpi.h` (ciclo de vida de MPI compartido)
+
+- `hipatia_mpi_ensure(rank, world_size)`: inicializa con `MPI_Init_thread(FUNNELED)` si hace
+  falta. Devuelve `-4` si MPI ya se finalizó o el nivel de hilos proporcionado es inferior a
+  `FUNNELED` (se comprueba con `MPI_Query_thread`, también cuando MPI ya venía inicializado).
+- `HIPATIA_BUILD_DLL` definido (DLL cargada desde Python): **no se registra ningún `atexit`**.
+- `HIPATIA_BUILD_DLL` sin definir (ejecutable normal): se registra `atexit`, que corre en el
+  `exit()` del CRT, fuera del loader lock. Ese ejecutable debe enlazar `hipatia_mpi_finalize()`.
+- `HIPATIA_EXPORT` protegido con `#ifndef`.
+- Capa de compatibilidad (ver 5.2): namespace `hipatia_mpi` con `ensure_initialized`.
+
+#### 4.2 `hipatia_lib.cpp`
+
+`hipatia_mpi_finalize()` ahora es idempotente y devuelve `int`:
+
+```cpp
+HIPATIA_EXPORT int hipatia_mpi_finalize(void) {
+    int i = 0, f = 0;
+    MPI_Initialized(&i); MPI_Finalized(&f);
+    if (i && !f) MPI_Finalize();
+    return 0;
+}
+```
+
+#### 4.3 `thermal_kernel.cpp` y `rad_kernel.cpp`
+
+- Sustituyen `finalize_mpi_atexit` y `ensure_mpi_initialized` por
+  `if (hipatia_mpi_ensure(rank, world_size) != 0) return -4;`.
+- **`thermal`:** `F` se construye completa en cada rango (`omp parallel for if(N >= min_n)`), y
+  `FF_row_sums` solo para las filas locales. Desaparecen el `Allgatherv` de `F`, `counts_mat` y
+  `displs_mat`. El chequeo `-3` queda solo para `N*T > INT_MAX`.
+- **`rad`:** `std::vector<double>().swap(A)` tras invertir.
+- **Ambos:** los `MPI_IN_PLACE` pasan `counts[rank]` y el tipo real (`MPI_DOUBLE` / `MPI_FLOAT`).
+- **Código de retorno nuevo: `-4`** (MPI finalizado o nivel de hilos insuficiente).
+
+Los parches se verificaron con la misma batería: resultados bit a bit idénticos a los originales
+con 1, 2, 3, 5 y 7 rangos, y con `N=4`/7 rangos y `N=1`/3 rangos. Además:
+
+- Llamar a `hipatia_mpi_finalize()` dos veces no da error, y un kernel llamado después devuelve
+  `-4`.
+- En modo ejecutable (con `atexit`), `mpiexec` termina con código 0.
+
+#### 4.4 `Makefile`
+
+| Problema del original | Corrección |
+|---|---|
+| No definía `-DHIPATIA_BUILD_DLL`: la DLL habría registrado el `atexit` | Define en `CPPFLAGS`, separado de `CXXFLAGS`, para que sobrescribir los flags no lo elimine |
+| `CXX ?= mpicxx` en Linux nunca se aplicaba (`make` ya trae `CXX=g++`); no encontraba `mpi.h` | Se comprueba `$(origin CXX)` |
+| Sin dependencias de cabeceras | `-MMD -MP` y `-include $(DEPS)` (un cambio en `hipatia_mpi.h` recompila todo lo que lo incluye) |
+| Cabeceras de MS-MPI con `-I` | `-isystem` (sin warnings de `mpi.h`, fuera de los `.d`) |
+| `clean` usaba `del` sobre un directorio | `rmdir /S /Q` en Windows |
+| `-fPIC` en Windows (solo da aviso) | `-fPIC` solo en Linux |
+| Sin plan B de enlazado | `make mpilib`: genera `build/libmsmpi.a` con `gendef` + `dlltool` (no probado en Windows) |
+
+`-O2` se mantiene como exige el profesor; no se añadió ningún otro flag de optimización.
+
+### 5. Incidencias durante la compilación en Windows
+
+#### 5.1 `g++: fatal error: no input files`
+
+- **Causa:** el instalador de MS-MPI crea la variable de entorno `MSMPI_INC` con barras invertidas
+  y barra final (`...\MPI\Include\`). Con `MSMPI_INC ?=` mandaba el entorno sobre el valor por
+  defecto, y la `\"` final escapaba la comilla de cierre del `-isystem`, así que `g++` se tragaba
+  el resto de la línea (incluido `-c src/hipatia_lib.cpp`) como parte de la ruta.
+- **Error mío:** en la primera prueba no tenía esa variable definida, por eso no salió.
+- **Solución:** las rutas se normalizan (`\` → `/`, sin `/` final). Prioridad: línea de comandos >
+  entorno (`MSMPI_INC`, `MSMPI_LIB64`) > valor por defecto. Se comprobó simulando las variables del
+  instalador con `make -n OS=Windows_NT`.
+
+#### 5.2 `'hipatia_mpi' has not been declared`
+
+- **Causa:** `hipatia_lib.cpp` llama a `hipatia_mpi::ensure_initialized(rank, world_size)` (y
+  llamaba a `hipatia_mpi::finalize_at_exit()`, ya comentada). Ese namespace estaba en la versión
+  anterior de `hipatia_mpi.h` (el archivo aparece como `M`, modificado, en git), y mi cabecera lo
+  sustituyó sin incluirlo.
+- **Error mío:** asumí que `hipatia_mpi.h` no existía y no había visto `hipatia_lib.cpp`.
+- **Solución:** capa de compatibilidad al final de `hipatia_mpi.h`. `ensure_initialized` delega en
+  `hipatia_mpi_ensure`; si MPI ya estaba finalizado deja `rank = 0` y `world_size = 1`, y el kernel
+  siguiente devuelve `-4`. Se probó con una lib de prueba que llama igual que la real.
+- **`finalize_at_exit()`** no se añadió a propósito: en modo DLL finalizaría de inmediato en vez
+  de al salir.
+
+#### 5.3 Rutas de include
+
+`#include "../include/hipatia_mpi.h"` en `src/hipatia_lib.cpp` es válido (la ruta es relativa a
+`src/` y no necesita `-Iinclude`). El `-Iinclude` del Makefile sirve para las demás cabeceras.
+
+### 6. Estructura del proyecto observada
+
+`3_MPI_Cpp/` contiene `build/` (con salida de CMake: `CMakeFiles/`, `CMakeCache.txt`,
+`cmake_install.cmake`, más `.o` y `libhipatia_native.dll.a`), `include/` (`hipatia_mpi.h`,
+`hipatia_types.h`, `rad_kernel.h`, `thermal_kernel.h`), `src/` (`hipatia_lib.cpp`,
+`rad_kernel.cpp`, `thermal_kernel.cpp`), `CMakeLists.txt`, `Makefile` y `libhipatia_native.dll`.
+
+- **Hay dos sistemas de compilación (Makefile y CMake) compartiendo `build/`.** El `clean` del
+  Makefile borra `build/` entero, incluida la caché de CMake. Si se usan los dos, conviene
+  `BUILDDIR = build_make` en el Makefile.
+- **No se ha revisado `CMakeLists.txt`.** Si se compila con CMake, `-DHIPATIA_BUILD_DLL` no llega
+  y habría que añadirlo, además del include y el enlazado de MS-MPI.
+- `hipatia_types.h` no se ha visto; se asume que contiene `ThermalInputsPlanar` y
+  `ThermalOutputsPlanar` con los campos usados por el código.
+
+### 7. Pendiente / checklist
+
+- [ ] Compilar y **enlazar de verdad con MS-MPI** (si falla `msmpi.lib` directo: `make mpilib` y
+      `make MSMPI_LIB=build/libmsmpi.a`; requiere `gendef` y `dlltool` de MinGW-w64/MSYS2).
+- [ ] Revisar **`hipatia_lib.cpp` completo**: otras llamadas al namespace `hipatia_mpi`, qué hace
+      con `rank`/`world_size`, y que no defina su propio `HIPATIA_EXPORT` (daría warning de
+      redefinición; usar el de `hipatia_mpi.h`).
+- [ ] Python, en **todos los rangos**: `atexit.register(lib.hipatia_mpi_finalize)` (o
+      `try/finally`), `restype = c_int` para `hipatia_mpi_finalize` (antes devolvía `void`), y
+      mapear el código `-4` como `-1`, `-2` y `-3`.
+- [ ] Probar `mpiexec -n 3` con un `N` no divisible, comparar el hash con el de 1 rango y
+      comprobar que el proceso **sale sin colgarse**.
+- [ ] `OMP_NUM_THREADS = nº_núcleos // ws` en `run_benchmarks.py` para la variante MPI + OpenMP.
+      Si la inversión domina, la solución estructural sería una inversión distribuida por bloques
+      de filas (cambio mayor, no hecho).
+- [ ] Revisar `CMakeLists.txt` (`-DHIPATIA_BUILD_DLL`, include y enlazado de MS-MPI) y decidir
+      qué sistema de compilación se mantiene.
+- [ ] Cargar la DLL con `ctypes` en Python 3.8+: `libgomp-1.dll` y `libwinpthread-1.dll` siguen
+      siendo dinámicas, puede hacer falta `os.add_dll_directory()` a la carpeta de MinGW.
+- [ ] Revisar los errores rojos de VS Code en `hipatia_lib.cpp` y `thermal_kernel.cpp` (2 cada
+      uno): pueden venir de la configuración de IntelliSense y no del compilador.
+- [ ] Opcional: mover `Partition` y `make_gather_layout` a la cabecera común; `MPI_Type_vector` en
+      lugar de las traspuestas finales de `thermal`; no comunicar las columnas nocturnas en `rad`.
+
+### 8. Archivos entregados
+
+`rad_kernel.cpp`, `thermal_kernel.cpp`, `hipatia_mpi.h` y `Makefile`.

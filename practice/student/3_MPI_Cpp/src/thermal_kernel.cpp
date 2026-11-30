@@ -1,85 +1,218 @@
 #include "thermal_kernel.h"
-#include "hipatia_mpi.h"
+#include "../include/hipatia_mpi.h"
+#include <cerrno>
+#include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <algorithm>
-#ifdef _OPENMP
-#  include <omp.h>
+
+// Sin -fopenmp los pragmas `omp` se ignoran a propósito: el código funciona en secuencial.
+#ifndef _OPENMP
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
 #endif
 
 // Constantes físicas del simulador Hipatia
 static const double CTE_SIGMA = 5.67e-8;
 static const double CTE_KELVIN = 273.15;
 
+// Máximo de iteraciones del punto fijo por paso horario
+static const int MAX_FIXED_POINT_ITERS = 100;
+
+// Valor por defecto del umbral de crossover (nº de celdas locales a partir del cual se paraleliza el paso horario)
+static const int DEFAULT_OMP_MIN_N = 512 ; //Umbral antiguo: 128 Razon:Así base ($61$) y medium ($305$) mantienen Thermal en ~0,08 s y ~1,6 s, mientras que large ($1.220$) y xlarge ($3.050$) sí activan OpenMP.
+
+// ---------------------------------------------------------------------------------------------
+// Utilidades MPI
+// ---------------------------------------------------------------------------------------------
+
+/** Reparto en bloques contiguos de n elementos entre ws rangos; el resto n % ws se reparte
+ *  entre los primeros rangos. */
+struct Partition {
+    std::vector<int> start; // primer elemento de cada rango
+    std::vector<int> cnt;   // nº de elementos de cada rango
+};
+
+static Partition make_partition(int n, int ws) {
+    Partition p;
+    p.start.assign((size_t)ws, 0);
+    p.cnt.assign((size_t)ws, 0);
+    const int base = n / ws;
+    const int rem = n % ws;
+    for (int r = 0; r < ws; ++r) {
+        p.cnt[(size_t)r] = base + (r < rem ? 1 : 0);
+        p.start[(size_t)r] = r * base + std::min(r, rem);
+    }
+    return p;
+}
+
+/** counts[r] = cnt[r] * mult, displs[r] = start[r] * mult (para MPI_Allgatherv). */
+static void make_gather_layout(const Partition& p, size_t mult,
+                               std::vector<int>& counts, std::vector<int>& displs) {
+    const size_t ws = p.cnt.size();
+    counts.assign(ws, 0);
+    displs.assign(ws, 0);
+    for (size_t r = 0; r < ws; ++r) {
+        counts[r] = (int)((size_t)p.cnt[r] * mult);
+        displs[r] = (int)((size_t)p.start[r] * mult);
+    }
+}
+
+/**
+ * Transposición por bloques: src es rows x cols (fila-mayor), dst resulta cols x rows:
+ * dst[c * rows + r] = src[r * cols + c]. Cada hilo escribe filas c distintas de dst.
+ */
+static void transpose_copy(const double* src, int rows, int cols, double* dst) {
+    const int B = 32;
+    const int n_col_blocks = (cols + B - 1) / B;
+#pragma omp parallel for schedule(static)
+    for (int bc = 0; bc < n_col_blocks; ++bc) {
+        const int c0 = bc * B;
+        const int c1 = std::min(cols, c0 + B);
+        for (int r0 = 0; r0 < rows; r0 += B) {
+            const int r1 = std::min(rows, r0 + B);
+            for (int c = c0; c < c1; ++c) {
+                for (int r = r0; r < r1; ++r) {
+                    dst[(size_t)c * (size_t)rows + (size_t)r] = src[(size_t)r * (size_t)cols + (size_t)c];
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Lee HIPATIA_THERMAL_OMP_MIN_N. Devuelve DEFAULT_OMP_MIN_N si no está definida o no es un
+ * entero >= 0 válido. Con 0 se fuerza la ejecución paralela para cualquier N.
+ */
+static int read_omp_min_n() {
+    const char* s = std::getenv("HIPATIA_THERMAL_OMP_MIN_N");
+    if (!s || !*s) return DEFAULT_OMP_MIN_N;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || errno == ERANGE) return DEFAULT_OMP_MIN_N;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' || v < 0 || v > INT_MAX) return DEFAULT_OMP_MIN_N;
+    return (int)v;
+}
+
 /**
  * Inversión de matriz general N x N mediante eliminación de Gauss-Jordan con pivoteo parcial.
  * Complejidad: O(N^3). Se ejecuta una sola vez al inicio de la simulación.
+ *
+ * Optimización: normalización y eliminación empiezan en k = col (las columnas < col de la parte
+ * izquierda ya son cero y no se vuelven a leer). La mitad derecha recibe las mismas operaciones
+ * que antes, por lo que la inversa es idéntica bit a bit.
+ *
+ * OpenMP: una única región paralela (if n >= 512) fuera del bucle `col`. Pivoteo, intercambio de
+ * filas y normalización en `single`; eliminación de filas r != col con `omp for schedule(static)`.
  */
 static bool invert_matrix_gauss_jordan(int n, const double* A, double* inv) {
-    std::vector<double> aug(n * 2 * n);
+    const size_t w = 2 * (size_t)n;
+    std::vector<double> aug((size_t)n * w);
 
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
-            aug[i * 2 * n + j] = A[i * n + j];
-            aug[i * 2 * n + (n + j)] = (i == j) ? 1.0 : 0.0;
+            aug[(size_t)i * w + j] = A[(size_t)i * n + j];
+            aug[(size_t)i * w + (n + j)] = (i == j) ? 1.0 : 0.0;
         }
     }
 
-    for (int col = 0; col < n; ++col) {
-        int pivot_row = col;
-        double max_val = std::fabs(aug[col * 2 * n + col]);
-        for (int r = col + 1; r < n; ++r) {
-            double val = std::fabs(aug[r * 2 * n + col]);
-            if (val > max_val) {
-                max_val = val;
-                pivot_row = r;
-            }
-        }
+    const int w_i = (int)w;
+    bool singular = false;
 
-        if (max_val < 1e-15) {
-            return false;
-        }
+#pragma omp parallel if(n >= 512)
+    {
+        for (int col = 0; col < n; ++col) {
+#pragma omp single
+            {
+                // Búsqueda del pivote máximo en la columna
+                int pivot_row = col;
+                double max_val = std::fabs(aug[(size_t)col * w + col]);
+                for (int r = col + 1; r < n; ++r) {
+                    double val = std::fabs(aug[(size_t)r * w + col]);
+                    if (val > max_val) {
+                        max_val = val;
+                        pivot_row = r;
+                    }
+                }
 
-        if (pivot_row != col) {
-            for (int k = 0; k < 2 * n; ++k) {
-                std::swap(aug[col * 2 * n + k], aug[pivot_row * 2 * n + k]);
-            }
-        }
+                if (max_val < 1e-15) {
+                    singular = true; // Matriz singular o mal condicionada
+                } else {
+                    // Intercambio de filas
+                    if (pivot_row != col) {
+                        for (int k = 0; k < w_i; ++k) {
+                            std::swap(aug[(size_t)col * w + k], aug[(size_t)pivot_row * w + k]);
+                        }
+                    }
 
-        double pivot = aug[col * 2 * n + col];
-        double inv_pivot = 1.0 / pivot;
-        for (int k = 0; k < 2 * n; ++k) {
-            aug[col * 2 * n + k] *= inv_pivot;
-        }
+                    double* row_p = &aug[(size_t)col * w];
 
-        for (int r = 0; r < n; ++r) {
-            if (r != col) {
-                double factor = aug[r * 2 * n + col];
+                    // Normalización de la fila pivote (solo k >= col)
+                    const double inv_pivot = 1.0 / row_p[col];
+                    for (int k = col; k < w_i; ++k) {
+                        row_p[k] *= inv_pivot;
+                    }
+                }
+            } // barrera implícita
+
+            if (singular) break; // decisión uniforme para todos los hilos
+
+            const double* row_c = &aug[(size_t)col * w];
+
+            // Eliminación en las demás filas (solo k >= col)
+#pragma omp for schedule(static)
+            for (int r = 0; r < n; ++r) {
+                if (r == col) continue;
+                double* __restrict row_r = &aug[(size_t)r * w];
+                const double factor = row_r[col];
                 if (std::fabs(factor) > 1e-18) {
-                    for (int k = 0; k < 2 * n; ++k) {
-                        aug[r * 2 * n + k] -= factor * aug[col * 2 * n + k];
+                    const double* __restrict pc = row_c;
+                    for (int k = col; k < w_i; ++k) {
+                        row_r[k] -= factor * pc[k];
                     }
                 }
             }
         }
     }
 
+    if (singular) return false;
+
+    // Copiar la parte derecha a la matriz inversa
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
-            inv[i * n + j] = aug[i * 2 * n + (n + j)];
+            inv[(size_t)i * n + j] = aug[(size_t)i * w + (n + j)];
         }
     }
 
     return true;
 }
 
+/**
+ * Producto escalar con 4 acumuladores independientes para ocultar la latencia de la suma FP64.
+ * (Cambia el orden de suma respecto al bucle secuencial: diferencias ~1e-16 relativas.)
+ */
+static inline double dot_unrolled4(const double* __restrict a, const double* __restrict b, int n) {
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    int j = 0;
+    for (; j + 4 <= n; j += 4) {
+        s0 += a[j + 0] * b[j + 0];
+        s1 += a[j + 1] * b[j + 1];
+        s2 += a[j + 2] * b[j + 2];
+        s3 += a[j + 3] * b[j + 3];
+    }
+    double s = (s0 + s1) + (s2 + s3);
+    for (; j < n; ++j) {
+        s += a[j] * b[j];
+    }
+    return s;
+}
+
 int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out) {
     if (!in || !out) return -1;
-
-    int rank = 0, world_size = 1;
-    hipatia_mpi::ensure_initialized(rank, world_size);
 
     const int N = in->number_cells;
     const int T = in->number_steps;
@@ -89,318 +222,399 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
     const double hc_i = in->indoor_convective_coeff;
     const double hc_o = in->outdoor_convective_coeff;
 
-    // Control de crossover híbrido: solo distribuir por MPI si world_size > 1 y N >= 64
-    const bool use_mpi = (world_size > 1 && N >= 64);
+    // --- Reparto MPI de celdas en bloques contiguos [i_start, i_end) ---
+    int rank = 0, world_size = 1;
+    if (hipatia_mpi_ensure(rank, world_size) != 0) return -4;
+    const bool use_mpi = (world_size > 1);
 
-    int j_start = 0;
-    int j_end = N;
-    int local_N = N;
-    std::vector<int> counts(world_size, 0);
-    std::vector<int> displs(world_size, 0);
+    const Partition part = make_partition(N, world_size);
+    const int i_start = part.start[(size_t)rank];
+    const int local_N = part.cnt[(size_t)rank];
 
-    if (use_mpi) {
-        int base_N = N / world_size;
-        int rem_N = N % world_size;
-        int off = 0;
-        for (int r = 0; r < world_size; ++r) {
-            counts[r] = base_N + (r < rem_N ? 1 : 0);
-            displs[r] = off;
-            off += counts[r];
-        }
-        j_start = displs[rank];
-        local_N = counts[rank];
-        j_end = j_start + local_N;
+    // Los Allgatherv usan contadores int: comprobación uniforme en todos los rangos.
+    if (use_mpi && ((size_t)N * (size_t)T > (size_t)INT_MAX)) {
+        return -3;
     }
 
-    // 1. Precomputar matriz F = FF * (eps[:, None] - 1.0) + I
-    std::vector<double> F(N * N);
-    std::vector<double> FF_row_sums(N, 0.0);
+    // Layouts de Allgatherv (en elementos): vectores de N y salidas finales (N x T)
+    std::vector<int> counts_vec, displs_vec;
+    std::vector<int> counts_out, displs_out;
+    if (use_mpi) {
+        make_gather_layout(part, 1, counts_vec, displs_vec);
+        make_gather_layout(part, (size_t)T, counts_out, displs_out);
+    }
 
-    #pragma omp parallel for schedule(static) if(N >= 64)
+    // Punto de cruce espacial: por debajo de este nº de celdas LOCALES las barreras de OpenMP
+    // cuestan más que el trabajo. Configurable con HIPATIA_THERMAL_OMP_MIN_N (0 = paralelo
+    // siempre, p. ej. para medir la penalización de las barreras en el tamaño base).
+    const int min_n = read_omp_min_n();
+    const bool par = (local_N >= min_n);
+    (void)par; // sin -fopenmp los pragmas se ignoran y `par` quedaría sin usar
+
+    // 1. Construir F = FF * (eps[:, None] - 1.0) + I COMPLETA en cada rango (cada rango la necesita
+    //    entera para invertirla). Es O(N^2), más barato que ensamblarla con un Allgatherv de N^2
+    //    doubles. F(i, j) = FF(i, j) * (emissivity[i] - 1.0) + (i == j ? 1.0 : 0.0).
+    //    FF_row_sums solo se guarda para las filas locales (índice local).
+    std::vector<double> F((size_t)N * N);
+    std::vector<double> FF_row_sums((size_t)local_N, 0.0); // solo filas locales (índice local)
+
+#pragma omp parallel for schedule(static) if(N >= min_n)
     for (int i = 0; i < N; ++i) {
-        double eps_minus_1 = in->emissivity[i] - 1.0;
+        const double eps_minus_1 = in->emissivity[i] - 1.0;
         double row_sum = 0.0;
         for (int j = 0; j < N; ++j) {
-            double ff_val = in->view_factor_matrix[i * N + j];
+            const double ff_val = in->view_factor_matrix[(size_t)i * N + j];
             row_sum += ff_val;
-            F[i * N + j] = ff_val * eps_minus_1 + ((i == j) ? 1.0 : 0.0);
+            F[(size_t)i * N + j] = ff_val * eps_minus_1 + ((i == j) ? 1.0 : 0.0);
         }
-        FF_row_sums[i] = row_sum;
+        if (i >= i_start && i < i_start + local_N) FF_row_sums[(size_t)(i - i_start)] = row_sum;
     }
 
-    // Invertir F una única vez O(N^3)
-    std::vector<double> F_inv(N * N);
+    // Invertir F una única vez O(N^3) (redundante en cada rango, sin comunicación)
+    std::vector<double> F_inv((size_t)N * N);
     if (!invert_matrix_gauss_jordan(N, F.data(), F_inv.data())) {
-        return -2;
+        return -2; // Fallo de inversión (uniforme en todos los rangos: F es idéntica)
     }
 
-    // Buffers temporales reutilizados en cada paso horario
-    std::vector<double> history_indoor(N, 0.0);
-    std::vector<double> history_outdoor(N, 0.0);
-    std::vector<double> old_outdoor_iter(N, 0.0);
-    std::vector<double> old_indoor_iter(N, 0.0);
-    std::vector<double> relative_error_outdoor(N, 0.0);
-    std::vector<double> relative_error_indoor(N, 0.0);
-
-    std::vector<double> Ebs_o(N, 0.0);
-    std::vector<double> J(N, 0.0);
-    std::vector<double> FF_J(N, 0.0);
-
-    // Estados previos para los predictores de temperatura
-    std::vector<double> temp_old(N, in->outdoor_air_temperature[0]);
-    std::vector<double> temp_old_old(N, in->outdoor_air_temperature[0]);
-    std::vector<double> temp_indoor_old(N, in->indoor_air_temperature[0]);
-    std::vector<double> temp_indoor_old_old(N, in->indoor_air_temperature[0]);
-
-    // Buffers para empaquetado de sincronización MPI al final de cada step
-    std::vector<double> send_step_buf;
-    std::vector<double> recv_step_buf;
-    std::vector<int> step_counts;
-    std::vector<int> step_displs;
+    // Buffers de salida por paso. Con world_size == 1 se escribe directamente en `out`
+    // (layout [T][N] == [T][local_N]); con más rangos se usan buffers locales [T][local_N]
+    // que se ensamblan una sola vez al final.
+    std::vector<double> buf_ti, buf_to, buf_qi, buf_qo, buf_rf, buf_lr, buf_rd;
+    double* ti_l = out->temperature_indoor;
+    double* to_l = out->temperature_outdoor;
+    double* qi_l = out->heat_flux_indoor;
+    double* qo_l = out->heat_flux_outdoor;
+    double* rf_l = out->radiant_heat_flux;
+    double* lr_l = out->long_radiant_heat_flux;
+    double* rd_l = out->radiosity;
     if (use_mpi) {
-        send_step_buf.resize(7 * local_N);
-        recv_step_buf.resize(7 * N);
-        step_counts.resize(world_size);
-        step_displs.resize(world_size);
-        int off = 0;
-        for (int r = 0; r < world_size; ++r) {
-            step_counts[r] = 7 * counts[r];
-            step_displs[r] = off;
-            off += step_counts[r];
-        }
+        const size_t sz = (size_t)T * (size_t)local_N;
+        buf_ti.assign(sz, 0.0);
+        buf_to.assign(sz, 0.0);
+        buf_qi.assign(sz, 0.0);
+        buf_qo.assign(sz, 0.0);
+        buf_rf.assign(sz, 0.0);
+        buf_lr.assign(sz, 0.0);
+        buf_rd.assign(sz, 0.0);
+        ti_l = buf_ti.data();
+        to_l = buf_to.data();
+        qi_l = buf_qi.data();
+        qo_l = buf_qo.data();
+        rf_l = buf_rf.data();
+        lr_l = buf_lr.data();
+        rd_l = buf_rd.data();
     }
 
-    // Bucle anual de simulación (T = 8761 pasos, dependencia secuencial estricta)
+    // Buffers temporales reutilizados en cada paso horario (estado local: local_N elementos)
+    std::vector<double> history_indoor((size_t)local_N, 0.0);
+    std::vector<double> history_outdoor((size_t)local_N, 0.0);
+    std::vector<double> old_outdoor_iter((size_t)local_N, 0.0);
+    std::vector<double> old_indoor_iter((size_t)local_N, 0.0);
+    std::vector<double> relative_error_outdoor((size_t)local_N, 0.0);
+    std::vector<double> relative_error_indoor((size_t)local_N, 0.0);
+
+    // Vectores globales (N elementos): se ensamblan con Allgatherv en cada iteración del punto fijo
+    std::vector<double> Ebs_o((size_t)N, 0.0);
+    std::vector<double> J((size_t)N, 0.0);
+
+    // Bandera de convergencia POR ITERACIÓN (1 = todas las celdas locales convergen). Cada
+    // iteración usa su propio elemento, así no hace falta resetearla ni una barrera extra entre
+    // la lectura de la iteración i y la escritura de la i+1 (con una única variable compartida,
+    // un hilo rápido podría reiniciarla antes de que otro la leyera y el equipo se
+    // desincronizaría en las barreras).
+    std::vector<int> conv_flags(MAX_FIXED_POINT_ITERS, 1);
+    // Bandera global por iteración (resultado del MPI_Allreduce, solo con world_size > 1)
+    std::vector<int> glob_flags(MAX_FIXED_POINT_ITERS, 1);
+
+    // Estados previos para los predictores de temperatura (solo celdas locales)
+    std::vector<double> temp_old((size_t)local_N, in->outdoor_air_temperature[0]);
+    std::vector<double> temp_old_old((size_t)local_N, in->outdoor_air_temperature[0]);
+    std::vector<double> temp_indoor_old((size_t)local_N, in->indoor_air_temperature[0]);
+    std::vector<double> temp_indoor_old_old((size_t)local_N, in->indoor_air_temperature[0]);
+
+    // Bucle anual de simulación (T = 8761 pasos). SECUENCIAL: dependencia temporal estricta
+    // (ventana CTF y predictores). Todos los rangos avanzan en lockstep; solo se paralelizan los
+    // bucles espaciales dentro de cada paso. La convolución CTF solo depende de la propia celda,
+    // por lo que no hay que intercambiar históricos entre rangos.
     for (int step = 0; step < T; ++step) {
         const double Tinf_o = in->outdoor_air_temperature[step];
         const double Tinf_i = in->indoor_air_temperature[step];
+        const int h = (step < num_roots) ? step : num_roots;
 
-        // 1) Convolución CTF sobre el rango espacial asignado
-        int h = (step < num_roots) ? step : num_roots;
-        #pragma omp parallel for schedule(static) if(local_N >= 64)
-        for (int j = j_start; j < j_end; ++j) {
-            double sum_hi = 0.0;
-            double sum_ho = 0.0;
-            for (int k = 0; k < h; ++k) {
-                int coeff_row = num_coeff - h + k;
-                int hist_step = step - h + k;
+        const size_t step_off = (size_t)step * (size_t)local_N;
+        double* cur_temp_out = to_l + step_off;
+        double* cur_temp_in = ti_l + step_off;
+        double* cur_flux_out = qo_l + step_off;
+        double* cur_flux_in = qi_l + step_off;
+        double* cur_rad_flux = rf_l + step_off;
+        double* cur_long_rad = lr_l + step_off;
+        double* cur_radiosity = rd_l + step_off;
 
-                int c_idx = coeff_row * N + j;
-                int h_idx = hist_step * N + j;
-
-                double ca = in->coeff_a_ctf_flip[c_idx];
-                double cb = in->coeff_b_ctf_flip[c_idx];
-                double cc = in->coeff_c_ctf_flip[c_idx];
-                double cd = in->coeff_d_ctf_flip[c_idx];
-
-                double ti = out->temperature_indoor[h_idx];
-                double to = out->temperature_outdoor[h_idx];
-                double qi = out->heat_flux_indoor[h_idx];
-                double qo = out->heat_flux_outdoor[h_idx];
-
-                sum_hi += ca * ti - cb * to - cd * qi;
-                sum_ho += cb * ti + cc * to - cd * qo;
-            }
-            history_indoor[j] = sum_hi;
-            history_outdoor[j] = sum_ho;
-        }
-
-        // 2) Predictor lineal
-        double* cur_temp_out = &out->temperature_outdoor[step * N];
-        double* cur_temp_in = &out->temperature_indoor[step * N];
-        double* cur_flux_out = &out->heat_flux_outdoor[step * N];
-        double* cur_flux_in = &out->heat_flux_indoor[step * N];
-        double* cur_rad_flux = &out->radiant_heat_flux[step * N];
-        double* cur_long_rad = &out->long_radiant_heat_flux[step * N];
-        double* cur_radiosity = &out->radiosity[step * N];
-
-        #pragma omp parallel for schedule(static) if(local_N >= 64)
-        for (int j = j_start; j < j_end; ++j) {
-            cur_temp_out[j] = 2.0 * temp_old[j] - temp_old_old[j];
-            old_outdoor_iter[j] = cur_temp_out[j];
-            cur_temp_in[j] = 2.0 * temp_indoor_old[j] - temp_indoor_old_old[j];
-            old_indoor_iter[j] = cur_temp_in[j];
-        }
-
-        bool converged = false;
+        // Estado compartido entre los hilos de la región del paso horario
+        std::fill(conv_flags.begin(), conv_flags.end(), 1);
+        int* const cf = conv_flags.data();
+        int* const gf = glob_flags.data();
         int iter_count = 0;
 
-        // Bucle iterativo de punto fijo (hasta 100 iteraciones)
-        for (int iter = 0; iter < 100; ++iter) {
-            iter_count = iter + 1;
+        // Una única región paralela por paso horario (equipo de 1 hilo si local_N < min_n).
+        // Todos los hilos recorren los bucles escalares (k, iter) de forma idéntica; el trabajo
+        // espacial se reparte con `omp for schedule(static)` (barrera implícita al final).
+        // Las llamadas MPI las hace solo el hilo maestro (MPI_THREAD_FUNNELED), entre barreras.
+#pragma omp parallel if(par)
+        {
+            // 1) Convolución CTF: memoria térmica de horas anteriores.
+            //    k fuera, j dentro (stride-1 sobre celdas locales). Para cada celda j el orden de
+            //    suma sobre k es el mismo que en secuencial -> resultado idéntico bit a bit.
+            //    schedule(static) asigna el mismo j al mismo hilo en todos los bucles de la región,
+            //    por lo que no hacen falta barreras entre los distintos k (nowait).
+            {
+                double* __restrict hi = history_indoor.data();
+                double* __restrict ho = history_outdoor.data();
 
-            // 3) Radiosidad de onda larga
-            #pragma omp parallel for schedule(static) if(local_N >= 64)
-            for (int j = j_start; j < j_end; ++j) {
-                double Ts_o_K = cur_temp_out[j] + CTE_KELVIN;
-                double Ts_o_K2 = Ts_o_K * Ts_o_K;
-                double Ts_o_K4 = Ts_o_K2 * Ts_o_K2;
-                Ebs_o[j] = CTE_SIGMA * in->emissivity[j] * Ts_o_K4
-                         + in->sky_irradiance_eps[step * N + j]
-                         + in->ground_irradiance_eps[step * N + j];
-            }
-
-            if (use_mpi) {
-                MPI_Allgatherv(
-                    MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                    Ebs_o.data(), counts.data(), displs.data(), MPI_DOUBLE,
-                    MPI_COMM_WORLD
-                );
-            }
-
-            // J = F_inv * Ebs_o
-            #pragma omp parallel for schedule(static) if(local_N >= 64)
-            for (int i = j_start; i < j_end; ++i) {
-                double sum_J = 0.0;
-                const double* row_ptr = &F_inv[i * N];
-                for (int j = 0; j < N; ++j) {
-                    sum_J += row_ptr[j] * Ebs_o[j];
+#pragma omp for schedule(static) nowait
+                for (int j = 0; j < local_N; ++j) {
+                    hi[j] = 0.0;
+                    ho[j] = 0.0;
                 }
-                J[i] = sum_J;
-                cur_radiosity[i] = sum_J;
-            }
 
-            if (use_mpi) {
-                MPI_Allgatherv(
-                    MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                    J.data(), counts.data(), displs.data(), MPI_DOUBLE,
-                    MPI_COMM_WORLD
-                );
-            }
+                for (int k = 0; k < h; ++k) {
+                    // Coeficientes: layout [num_coeff][N] con índice global de celda (i_start + j)
+                    const size_t coeff_off = (size_t)(num_coeff - h + k) * N + (size_t)i_start;
+                    // Históricos: layout local [T][local_N]
+                    const size_t hist_off = (size_t)(step - h + k) * (size_t)local_N;
 
-            // FF_J = FF * J
-            #pragma omp parallel for schedule(static) if(local_N >= 64)
-            for (int i = j_start; i < j_end; ++i) {
-                double sum_ff = 0.0;
-                const double* ff_row = &in->view_factor_matrix[i * N];
-                for (int j = 0; j < N; ++j) {
-                    sum_ff += ff_row[j] * J[j];
-                }
-                FF_J[i] = sum_ff;
-                double qrdl = -(J[i] * FF_row_sums[i] - sum_ff);
-                cur_long_rad[i] = qrdl;
-                cur_rad_flux[i] = in->solar_global_irradiance[step * N + i] + qrdl;
-            }
+                    const double* __restrict ca = in->coeff_a_ctf_flip + coeff_off;
+                    const double* __restrict cb = in->coeff_b_ctf_flip + coeff_off;
+                    const double* __restrict cc = in->coeff_c_ctf_flip + coeff_off;
+                    const double* __restrict cd = in->coeff_d_ctf_flip + coeff_off;
 
-            // 4) Balance convectivo-radiativo y conducción CTF
-            #pragma omp parallel for schedule(static) if(local_N >= 64)
-            for (int j = j_start; j < j_end; ++j) {
-                double ca0 = in->coeff_a0[j];
-                double cb0 = in->coeff_b0[j];
-                double cc0 = in->coeff_c0[j];
+                    const double* __restrict ti = ti_l + hist_off;
+                    const double* __restrict to = to_l + hist_off;
+                    const double* __restrict qi = qi_l + hist_off;
+                    const double* __restrict qo = qo_l + hist_off;
 
-                double det = (ca0 + hc_i) * (cc0 - hc_o) + (cb0 * cb0);
-                double A_val = cc0 - hc_o;
-                double B_val = cb0;
-                double C_val = -B_val;
-                double D_val = ca0 + hc_i;
-
-                double Tcr_o = Tinf_o + cur_rad_flux[j] / hc_o;
-                double E_val = hc_i * Tinf_i - history_indoor[j];
-                double F_val = -hc_o * Tcr_o - history_outdoor[j];
-
-                double inv_det = 1.0 / det;
-                double Ts_i = inv_det * (A_val * E_val + B_val * F_val);
-                double Ts_o = inv_det * (C_val * E_val + D_val * F_val);
-
-                cur_temp_in[j] = Ts_i;
-                cur_temp_out[j] = Ts_o;
-                cur_flux_in[j] = ca0 * Ts_i - cb0 * Ts_o + history_indoor[j];
-                cur_flux_out[j] = cb0 * Ts_i + cc0 * Ts_o + history_outdoor[j];
-            }
-
-            // 5) Criterio de parada: error relativo < 0.05%
-            bool local_all_converged = true;
-            #pragma omp parallel for schedule(static) reduction(&:local_all_converged) if(local_N >= 64)
-            for (int j = j_start; j < j_end; ++j) {
-                double den_o = std::fabs(cur_temp_out[j]);
-                if (den_o < 1e-10) den_o = 1e-10;
-                double den_i = std::fabs(cur_temp_in[j]);
-                if (den_i < 1e-10) den_i = 1e-10;
-
-                double err_o = std::fabs(cur_temp_out[j] / den_o - old_outdoor_iter[j] / den_o) * 100.0;
-                double err_i = std::fabs(cur_temp_in[j] / den_i - old_indoor_iter[j] / den_i) * 100.0;
-
-                relative_error_outdoor[j] = err_o;
-                relative_error_indoor[j] = err_i;
-
-                if (err_o >= 0.05 || err_i >= 0.05) {
-                    local_all_converged = false;
+#pragma omp for schedule(static) nowait
+                    for (int j = 0; j < local_N; ++j) {
+                        hi[j] += ca[j] * ti[j] - cb[j] * to[j] - cd[j] * qi[j];
+                        ho[j] += cb[j] * ti[j] + cc[j] * to[j] - cd[j] * qo[j];
+                    }
                 }
             }
 
-            int global_conv_flag = local_all_converged ? 1 : 0;
-            if (use_mpi) {
-                int local_flag = global_conv_flag;
-                MPI_Allreduce(&local_flag, &global_conv_flag, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-            }
-
-            if (global_conv_flag) {
-                converged = true;
-                break;
-            }
-
-            for (int j = j_start; j < j_end; ++j) {
+            // 2) Predictor lineal para la primera estimación
+            //    (su barrera final también garantiza que la convolución CTF ha terminado)
+#pragma omp for schedule(static)
+            for (int j = 0; j < local_N; ++j) {
+                cur_temp_out[j] = 2.0 * temp_old[j] - temp_old_old[j];
                 old_outdoor_iter[j] = cur_temp_out[j];
+                cur_temp_in[j] = 2.0 * temp_indoor_old[j] - temp_indoor_old_old[j];
                 old_indoor_iter[j] = cur_temp_in[j];
             }
-        }
 
-        // Sincronizar las 7 salidas del paso horario entre todos los rangos para la historia CTF
-        if (use_mpi) {
-            for (int idx = 0; idx < local_N; ++idx) {
-                int j = j_start + idx;
-                send_step_buf[idx * 7 + 0] = cur_temp_in[j];
-                send_step_buf[idx * 7 + 1] = cur_temp_out[j];
-                send_step_buf[idx * 7 + 2] = cur_flux_in[j];
-                send_step_buf[idx * 7 + 3] = cur_flux_out[j];
-                send_step_buf[idx * 7 + 4] = cur_rad_flux[j];
-                send_step_buf[idx * 7 + 5] = cur_long_rad[j];
-                send_step_buf[idx * 7 + 6] = cur_radiosity[j];
+            // Bucle iterativo de punto fijo (hasta MAX_FIXED_POINT_ITERS iteraciones)
+            for (int iter = 0; iter < MAX_FIXED_POINT_ITERS; ++iter) {
+#pragma omp master
+                iter_count = iter + 1; // solo se lee tras la región paralela (sin barrera aquí)
+
+                // 3) Radiosidad de onda larga: Ebs_o de las celdas locales, escrito en su
+                //    posición global de Ebs_o (listo para Allgatherv in-place)
+#pragma omp for schedule(static)
+                for (int j = 0; j < local_N; ++j) {
+                    const int gj = i_start + j;
+                    double Ts_o_K = cur_temp_out[j] + CTE_KELVIN;
+                    double Ts_o_K2 = Ts_o_K * Ts_o_K;
+                    double Ts_o_K4 = Ts_o_K2 * Ts_o_K2;
+                    Ebs_o[(size_t)gj] = CTE_SIGMA * in->emissivity[gj] * Ts_o_K4
+                                      + in->sky_irradiance_eps[(size_t)step * N + gj]
+                                      + in->ground_irradiance_eps[(size_t)step * N + gj];
+                }
+
+                // Sincronización de Ebs_o (N elementos). La barrera del `omp for` anterior
+                // garantiza que todos los hilos han escrito su parte.
+                if (use_mpi) {
+#pragma omp master
+                    {
+                        MPI_Allgatherv(MPI_IN_PLACE, counts_vec[(size_t)rank], MPI_DOUBLE,
+                                       Ebs_o.data(), counts_vec.data(), displs_vec.data(),
+                                       MPI_DOUBLE, MPI_COMM_WORLD);
+                    }
+#pragma omp barrier
+                }
+
+                // J_local = F_inv[filas locales] * Ebs_o  (producto escalar con 4 acumuladores)
+#pragma omp for schedule(static)
+                for (int i = 0; i < local_N; ++i) {
+                    const int gi = i_start + i;
+                    const double sum_J = dot_unrolled4(&F_inv[(size_t)gi * N], Ebs_o.data(), N);
+                    J[(size_t)gi] = sum_J;
+                    cur_radiosity[i] = sum_J;
+                }
+
+                // Sincronización de J (N elementos)
+                if (use_mpi) {
+#pragma omp master
+                    {
+                        MPI_Allgatherv(MPI_IN_PLACE, counts_vec[(size_t)rank], MPI_DOUBLE,
+                                       J.data(), counts_vec.data(), displs_vec.data(),
+                                       MPI_DOUBLE, MPI_COMM_WORLD);
+                    }
+#pragma omp barrier
+                }
+
+                // Bucle fusionado por celda local i. Cada celda solo usa su propio índice y
+                // vectores ya completos tras la barrera anterior (J, history_*), así que se
+                // fusionan: FF_J, flujo radiante, balance convectivo-radiativo + conducción CTF,
+                // error relativo y copia a old_*_iter. El orden de operaciones por celda es el
+                // mismo que antes.
+                int local_ok = 1; // privado de cada hilo
+#pragma omp for schedule(static) nowait
+                for (int i = 0; i < local_N; ++i) {
+                    const int gi = i_start + i;
+
+                    // FF_J = FF * J  (producto escalar con 4 acumuladores)
+                    const double ff_j = dot_unrolled4(&in->view_factor_matrix[(size_t)gi * N], J.data(), N);
+
+                    // qrdl_o = -( J[i] * FF_row_sums[i] - FF_J[i] )
+                    const double qrdl = -(J[(size_t)gi] * FF_row_sums[(size_t)i] - ff_j);
+                    cur_long_rad[i] = qrdl;
+                    cur_rad_flux[i] = in->solar_global_irradiance[(size_t)step * N + gi] + qrdl;
+
+                    // 4) Balance convectivo-radiativo y conducción CTF
+                    const double ca0 = in->coeff_a0[gi];
+                    const double cb0 = in->coeff_b0[gi];
+                    const double cc0 = in->coeff_c0[gi];
+
+                    const double det = (ca0 + hc_i) * (cc0 - hc_o) + (cb0 * cb0);
+                    const double A_val = cc0 - hc_o;
+                    const double B_val = cb0;
+                    const double C_val = -B_val;
+                    const double D_val = ca0 + hc_i;
+
+                    const double Tcr_o = Tinf_o + cur_rad_flux[i] / hc_o;
+                    const double E_val = hc_i * Tinf_i - history_indoor[i];
+                    const double F_val = -hc_o * Tcr_o - history_outdoor[i];
+
+                    const double inv_det = 1.0 / det;
+                    const double Ts_i = inv_det * (A_val * E_val + B_val * F_val);
+                    const double Ts_o = inv_det * (C_val * E_val + D_val * F_val);
+
+                    cur_temp_in[i] = Ts_i;
+                    cur_temp_out[i] = Ts_o;
+                    cur_flux_in[i] = ca0 * Ts_i - cb0 * Ts_o + history_indoor[i];
+                    cur_flux_out[i] = cb0 * Ts_i + cc0 * Ts_o + history_outdoor[i];
+
+                    // 5) Criterio de parada: error relativo < 0.05% (reducción AND sin carreras)
+                    double den_o = std::fabs(cur_temp_out[i]);
+                    if (den_o < 1e-10) den_o = 1e-10;
+                    double den_i = std::fabs(cur_temp_in[i]);
+                    if (den_i < 1e-10) den_i = 1e-10;
+
+                    const double err_o = std::fabs(cur_temp_out[i] / den_o - old_outdoor_iter[i] / den_o) * 100.0;
+                    const double err_i = std::fabs(cur_temp_in[i] / den_i - old_indoor_iter[i] / den_i) * 100.0;
+
+                    relative_error_outdoor[(size_t)i] = err_o;
+                    relative_error_indoor[(size_t)i] = err_i;
+
+                    if (err_o >= 0.05 || err_i >= 0.05) {
+                        local_ok = 0;
+                    }
+
+                    // Copia a old_*_iter (si converge se hace break y estos buffers no se vuelven a
+                    // leer: el predictor los reinicializa en el paso siguiente)
+                    old_outdoor_iter[i] = cur_temp_out[i];
+                    old_indoor_iter[i] = cur_temp_in[i];
+                }
+
+                // Reducción AND intra-rango sin carreras: cada hilo anota su resultado (todos
+                // escriben el mismo 0)
+                if (!local_ok) {
+#pragma omp atomic write
+                    cf[iter] = 0;
+                }
+#pragma omp barrier
+                // Tras la barrera todos ven la misma bandera local; nadie la vuelve a escribir.
+                if (use_mpi) {
+                    // Convergencia global: todos los rangos salen del punto fijo en la misma
+                    // iteración exacta.
+#pragma omp master
+                    {
+                        int local_all_conv = cf[iter];
+                        int global_all_conv = 1;
+                        MPI_Allreduce(&local_all_conv, &global_all_conv, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                        gf[iter] = global_all_conv;
+                    }
+#pragma omp barrier
+                    if (gf[iter] != 0) {
+                        break; // decisión uniforme para todos los hilos y rangos
+                    }
+                } else {
+                    if (cf[iter] != 0) {
+                        break; // decisión uniforme para todos los hilos
+                    }
+                }
             }
-            MPI_Allgatherv(
-                send_step_buf.data(), 7 * local_N, MPI_DOUBLE,
-                recv_step_buf.data(), step_counts.data(), step_displs.data(), MPI_DOUBLE,
-                MPI_COMM_WORLD
-            );
-            for (int j = 0; j < N; ++j) {
-                cur_temp_in[j]   = recv_step_buf[j * 7 + 0];
-                cur_temp_out[j]  = recv_step_buf[j * 7 + 1];
-                cur_flux_in[j]   = recv_step_buf[j * 7 + 2];
-                cur_flux_out[j]  = recv_step_buf[j * 7 + 3];
-                cur_rad_flux[j]  = recv_step_buf[j * 7 + 4];
-                cur_long_rad[j]  = recv_step_buf[j * 7 + 5];
-                cur_radiosity[j] = recv_step_buf[j * 7 + 6];
+
+            // Desplazar estados previos para el siguiente paso horario
+#pragma omp for schedule(static)
+            for (int j = 0; j < local_N; ++j) {
+                temp_old_old[j] = temp_old[j];
+                temp_old[j] = cur_temp_out[j];
+                temp_indoor_old_old[j] = temp_indoor_old[j];
+                temp_indoor_old[j] = cur_temp_in[j];
             }
-        }
+        } // fin de la región paralela del paso horario
+
+        // Si el bucle terminó por break, la bandera de la última iteración vale 1; si agotó las
+        // iteraciones sin converger, vale 0 (global con MPI, local sin MPI).
+        const bool converged = use_mpi ? (gf[iter_count - 1] != 0) : (cf[iter_count - 1] != 0);
 
         out->number_iterations[step] = iter_count;
         if (converged) {
             out->convergence_indoor[step] = 1;
             out->convergence_outdoor[step] = 1;
         } else {
-            int local_in = 1, local_out = 1;
-            for (int j = j_start; j < j_end; ++j) {
-                if (relative_error_indoor[j] >= 0.05) local_in = 0;
-                if (relative_error_outdoor[j] >= 0.05) local_out = 0;
+            int conv_in = 1;
+            int conv_out = 1;
+            for (int j = 0; j < local_N; ++j) {
+                if (relative_error_indoor[(size_t)j] >= 0.05) conv_in = 0;
+                if (relative_error_outdoor[(size_t)j] >= 0.05) conv_out = 0;
             }
-            int global_in = local_in, global_out = local_out;
             if (use_mpi) {
-                MPI_Allreduce(&local_in, &global_in, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-                MPI_Allreduce(&local_out, &global_out, 1, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                // `converged` es uniforme en todos los rangos, así que todos entran aquí a la vez
+                int loc[2] = {conv_in, conv_out};
+                int glob[2] = {1, 1};
+                MPI_Allreduce(loc, glob, 2, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                conv_in = glob[0];
+                conv_out = glob[1];
             }
-            out->convergence_indoor[step] = global_in ? 1 : 0;
-            out->convergence_outdoor[step] = global_out ? 1 : 0;
+            out->convergence_indoor[step] = conv_in ? 1 : 0;
+            out->convergence_outdoor[step] = conv_out ? 1 : 0;
         }
+    }
 
-        // Desplazar estados previos para el siguiente paso horario
-        #pragma omp parallel for schedule(static) if(N >= 64)
-        for (int j = 0; j < N; ++j) {
-            temp_old_old[j] = temp_old[j];
-            temp_old[j] = cur_temp_out[j];
-            temp_indoor_old_old[j] = temp_indoor_old[j];
-            temp_indoor_old[j] = cur_temp_in[j];
-        }
+    // Ensamblado final único: [T][local_N] -> [local_N][T] -> Allgatherv -> [N][T] -> [T][N].
+    // Con world_size == 1 los resultados ya están en `out` en su disposición definitiva.
+    if (use_mpi) {
+        std::vector<double> G((size_t)N * (size_t)T); // matriz global [N][T]
+
+        auto gather_one = [&](std::vector<double>& local_buf, double* dst) {
+            // Bloque propio [local_N][T] colocado en su posición global de G
+            transpose_copy(local_buf.data(), T, local_N, G.data() + (size_t)i_start * (size_t)T);
+            std::vector<double>().swap(local_buf); // liberar el buffer local ya consumido
+            MPI_Allgatherv(MPI_IN_PLACE, counts_out[(size_t)rank], MPI_DOUBLE,
+                           G.data(), counts_out.data(), displs_out.data(),
+                           MPI_DOUBLE, MPI_COMM_WORLD);
+            // [N][T] -> [T][N]
+            transpose_copy(G.data(), N, T, dst);
+        };
+
+        gather_one(buf_ti, out->temperature_indoor);
+        gather_one(buf_to, out->temperature_outdoor);
+        gather_one(buf_qi, out->heat_flux_indoor);
+        gather_one(buf_qo, out->heat_flux_outdoor);
+        gather_one(buf_rf, out->radiant_heat_flux);
+        gather_one(buf_lr, out->long_radiant_heat_flux);
+        gather_one(buf_rd, out->radiosity);
     }
 
     return 0;

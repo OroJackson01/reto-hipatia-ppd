@@ -1,5 +1,5 @@
 #include "hipatia_types.h"
-#include "hipatia_mpi.h"
+#include "../include/hipatia_mpi.h"
 #include "thermal_kernel.h"
 #include "rad_kernel.h"
 
@@ -41,6 +41,16 @@ HIPATIA_EXPORT int hipatia_diffuse_isotropic_run(
     return run_diffuse_isotropic_c(N, P, T, cell_normals, patch_dirs, tau_matrix, omega_vec, sky_mask, diffuse_horiz_used, diffuse_irradiance, unoccluded_diffuse);
 }
 
-HIPATIA_EXPORT void hipatia_mpi_finalize() {
-    hipatia_mpi::finalize_at_exit();
+//Conforme a hipatia
+HIPATIA_EXPORT int hipatia_mpi_finalize(void) {
+    int i = 0, f = 0;
+    MPI_Initialized(&i); MPI_Finalized(&f);
+    if (i && !f) MPI_Finalize();
+    return 0;
 }
+
+
+//Sustituido por version optimizada
+//HIPATIA_EXPORT void hipatia_mpi_finalize() {
+//    hipatia_mpi::finalize_at_exit();
+//}

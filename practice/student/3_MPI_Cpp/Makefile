@@ -3,46 +3,104 @@
 # No usar flags agresivas (-O3, -march=native, -ffast-math).
 # Se utiliza el nivel de optimización estándar por defecto (-O2).
 # Versión 3_MPI_Cpp (Híbrida MPI + OpenMP).
+#
+# Uso:
+#   make                 -> compila libhipatia_native.dll (Windows) / .so (Linux)
+#   make clean
+#   make mpilib          -> (solo Windows, opcional) genera build/libmsmpi.a desde msmpi.dll
+#                           por si el enlace directo con msmpi.lib falla; luego:
+#                           make MSMPI_LIB=build/libmsmpi.a
+# Variables sobrescribibles: MSMPI_INC, MSMPI_LIB, CXX, OPT (nivel de optimización).
 # ==============================================================================
 
-MSMPI_INC = C:/Program Files (x86)/Microsoft SDKs/MPI/Include
-MSMPI_LIB = C:/Program Files (x86)/Microsoft SDKs/MPI/Lib/x64/msmpi.lib
-
-ifeq ($(OS),Windows_NT)
-    CXX ?= g++
-    CXXFLAGS ?= -O2 -fopenmp -Wall -Wextra -std=c++17 -fPIC -Iinclude -I"$(MSMPI_INC)"
-    LDFLAGS ?= -shared -fopenmp
-    LIBS = "$(MSMPI_LIB)"
-    TARGET = libhipatia_native.dll
-    RM = del /Q /F
-    MKDIR = if not exist $(BUILDDIR) mkdir $(BUILDDIR)
-else
-    CXX ?= mpicxx
-    CXXFLAGS ?= -O2 -fopenmp -Wall -Wextra -std=c++17 -fPIC -Iinclude
-    LDFLAGS ?= -shared -fopenmp
-    LIBS =
-    TARGET = libhipatia_native.so
-    RM = rm -rf
-    MKDIR = mkdir -p $(BUILDDIR)
-endif
-
-SRCDIR = src
-INCDIR = include
+SRCDIR   = src
+INCDIR   = include
 BUILDDIR = build
 
+OPT ?= -O2
+
+# --- Rutas de MS-MPI (solo Windows) -------------------------------------------
+# El instalador de MS-MPI define las variables de entorno MSMPI_INC y MSMPI_LIB64 con barras
+# invertidas y barra final (p. ej. C:\...\MPI\Include\). Esa barra final antes de la comilla de
+# cierre escapaba la comilla y g++ se quedaba sin ficheros de entrada. Por eso las rutas se
+# normalizan: '\' -> '/' y sin '/' final. Orden de prioridad: línea de comandos > entorno > defecto.
+norm = $(patsubst %/,%,$(subst \,/,$(1)))
+
+ifneq ($(origin MSMPI_INC),command line)
+    MSMPI_INC := $(call norm,$(if $(MSMPI_INC),$(MSMPI_INC),C:/Program Files (x86)/Microsoft SDKs/MPI/Include))
+endif
+ifneq ($(origin MSMPI_LIB),command line)
+    MSMPI_LIB := $(call norm,$(if $(MSMPI_LIB64),$(MSMPI_LIB64),C:/Program Files (x86)/Microsoft SDKs/MPI/Lib/x64))/msmpi.lib
+endif
+MSMPI_DLL ?= C:/Windows/System32/msmpi.dll
+
+# CXX viene predefinido por make (g++), así que `CXX ?=` NUNCA se aplicaba: se comprueba el origen.
+ifeq ($(OS),Windows_NT)
+    ifeq ($(origin CXX),default)
+        CXX = g++
+    endif
+    # -isystem: las cabeceras de MS-MPI no generan warnings con -Wall -Wextra ni entran en las
+    # dependencias (.d). En Windows todo el código es PIC: -fPIC solo daría un aviso.
+    PLATFORM_CPPFLAGS = -isystem "$(MSMPI_INC)"
+    PLATFORM_CXXFLAGS =
+    LIBS     = "$(MSMPI_LIB)"
+    TARGET   = libhipatia_native.dll
+else
+    ifeq ($(origin CXX),default)
+        CXX = mpicxx
+    endif
+    PLATFORM_CPPFLAGS =
+    PLATFORM_CXXFLAGS = -fPIC
+    LIBS     =
+    TARGET   = libhipatia_native.so
+endif
+
+# HIPATIA_BUILD_DLL: la librería NO registra std::atexit(MPI_Finalize) (loader lock en Windows).
+# Python debe llamar a hipatia_mpi_finalize() en todos los rangos antes de salir.
+# CPPFLAGS (defines + includes) va separado de CXXFLAGS para que sobrescribir CXXFLAGS desde la
+# línea de comandos o el entorno no elimine el define imprescindible.
+CPPFLAGS += -DHIPATIA_BUILD_DLL -I$(INCDIR) $(PLATFORM_CPPFLAGS)
+CXXFLAGS ?= $(OPT) -fopenmp -Wall -Wextra -std=c++17 $(PLATFORM_CXXFLAGS)
+LDFLAGS  ?= -shared -fopenmp
+
 SOURCES = $(wildcard $(SRCDIR)/*.cpp)
-OBJECTS = $(patsubst $(SRCDIR)/%.cpp, $(BUILDDIR)/%.o, $(SOURCES))
+OBJECTS = $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.o,$(SOURCES))
+DEPS    = $(OBJECTS:.o=.d)
 
 all: $(TARGET)
 
 $(TARGET): $(OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-$(BUILDDIR)/%.o: $(SRCDIR)/%.cpp
-	@$(MKDIR)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+# -MMD -MP: genera build/*.d para que un cambio en hipatia_mpi.h u otra cabecera recompile
+# lo que depende de ella.
+$(BUILDDIR)/%.o: $(SRCDIR)/%.cpp | $(BUILDDIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILDDIR):
+ifeq ($(OS),Windows_NT)
+	@if not exist $(BUILDDIR) mkdir $(BUILDDIR)
+else
+	@mkdir -p $(BUILDDIR)
+endif
 
 clean:
-	$(RM) $(BUILDDIR) $(TARGET)
+ifeq ($(OS),Windows_NT)
+	-@if exist $(BUILDDIR) rmdir /S /Q $(BUILDDIR)
+	-@if exist $(TARGET) del /Q /F $(TARGET)
+else
+	rm -rf $(BUILDDIR) $(TARGET)
+endif
 
-.PHONY: all clean
+ifeq ($(OS),Windows_NT)
+# Opcional: biblioteca de importación estilo MinGW a partir de msmpi.dll (requiere gendef y
+# dlltool, incluidos en MinGW-w64/MSYS2).
+mpilib: | $(BUILDDIR)
+	gendef - "$(MSMPI_DLL)" > $(BUILDDIR)/msmpi.def
+	dlltool -d $(BUILDDIR)/msmpi.def -D msmpi.dll -l $(BUILDDIR)/libmsmpi.a
+	@echo Generado $(BUILDDIR)/libmsmpi.a: make MSMPI_LIB=$(BUILDDIR)/libmsmpi.a
+endif
+
+-include $(DEPS)
+
+.PHONY: all clean mpilib
