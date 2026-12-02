@@ -274,7 +274,7 @@ int run_reflected_irradiance_c(
     {
         std::vector<double> out_i(T_day, 0.0);
 
-#pragma omp for schedule(static)
+#pragma omp for schedule(guided)
         for (int il = 0; il < local_N; ++il) {
             double* __restrict o = out_i.data();
             std::fill(out_i.begin(), out_i.end(), 0.0);

@@ -1,6 +1,13 @@
-"""Student-owned orchestration of the three models (Fase 1: Secuencial C++)."""
+"""Student-owned orchestration of the three models (concurrencia entre ramas)."""
 
 from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 
 from practice.infrastructure.contracts import ExecutionResults, PracticeInputs
 from practice.student.geometry_model import run_geometry_model
@@ -16,9 +23,16 @@ def run_geometry_radiation_branch(data):
 
 
 def execute_models(inputs: PracticeInputs) -> ExecutionResults:
-  """Ejecución secuencial de las dos ramas para validar 1_Secuencial_Cpp."""
-  geometry, radiation = run_geometry_radiation_branch(inputs.geometry_radiation)
-  thermal = run_thermal_model(inputs.thermal)
+  """Ejecución concurrente de Rama 1 (View -> Rad) y Rama 2 (Thermal)."""
+  os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+  os.environ.setdefault("MKL_NUM_THREADS", "1")
+  os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
+  with ThreadPoolExecutor(max_workers=2) as executor:
+    future_geo_rad = executor.submit(run_geometry_radiation_branch, inputs.geometry_radiation)
+    future_thermal = executor.submit(run_thermal_model, inputs.thermal)
+    geometry, radiation = future_geo_rad.result()
+    thermal = future_thermal.result()
 
   return ExecutionResults(
     geometry=geometry,

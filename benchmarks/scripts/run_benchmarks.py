@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 from datetime import datetime, timezone
 import json
 import importlib
@@ -72,6 +73,8 @@ IMPL_PY = "0_Secuencial_Python"
 IMPL_CPP = "1_Secuencial_Cpp"
 IMPL_OMP = "2_OpenMP_Cpp"
 IMPL_MPI = "3_MPI_Cpp"
+IMPL_GPU = "4_GPU_Cpp"
+ALL_IMPLS = (IMPL_PY, IMPL_CPP, IMPL_OMP, IMPL_MPI, IMPL_GPU)
 PY_IMPLS = (IMPL_PY,)
 DEFAULT_REPS = 3
 
@@ -120,9 +123,51 @@ def detect_cpu_count() -> int:
   return n or os.cpu_count() or 1
 
 
+def detect_total_ram_gb() -> float | None:
+  """Detecta la RAM física total en GiB (Windows via GlobalMemoryStatusEx, Linux via /proc/meminfo)."""
+  if os.name == "nt":
+    class MEMORYSTATUSEX(ctypes.Structure):
+      _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("sullAvailExtendedVirtual", ctypes.c_uint64),
+      ]
+
+    stat = MEMORYSTATUSEX()
+    stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+      return stat.ullTotalPhys / (1024 ** 3)
+    return None
+
+  meminfo = Path("/proc/meminfo")
+  if meminfo.is_file():
+    try:
+      for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.startswith("MemTotal:"):
+          parts = line.split()
+          if len(parts) >= 2:
+            return int(parts[1]) / (1024 ** 2)
+    except OSError:
+      return None
+  return None
+
+
 def _dll_search_dirs() -> list[str]:
-  """Directorios de DLL coherentes con la arquitectura del Python en uso."""
-  dirs = DLL_DIRS_PYTHON_64 if struct.calcsize("P") * 8 == 64 else DLL_DIRS_PYTHON_32
+  """Directorios de DLL coherentes con la arquitectura del Python en uso (incluye g++ del PATH y MS-MPI)."""
+  dirs = list(DLL_DIRS_PYTHON_64 if struct.calcsize("P") * 8 == 64 else DLL_DIRS_PYTHON_32)
+  gxx = shutil.which(GXX)
+  if gxx:
+    gxx_dir = str(Path(gxx).resolve().parent)
+    if gxx_dir not in dirs:
+      dirs.insert(0, gxx_dir)
+  if os.path.isdir(MSMPI_BIN) and MSMPI_BIN not in dirs:
+    dirs.append(MSMPI_BIN)
   return [d for d in dirs if os.path.isdir(d)]
 
 
@@ -434,6 +479,9 @@ def _build_jobs(args: argparse.Namespace) -> list[dict]:
   # Por defecto OpenMP usa TODOS los procesadores detectados; --omp-threads permite un barrido.
   omp_counts = args.omp_threads if args.omp_threads else [max_cpus]
 
+  # 4_GPU_Cpp queda excluida por defecto salvo que se pase explícitamente en --impls.
+  selected_impls = set(args.impls) if args.impls is not None else {IMPL_PY, IMPL_CPP, IMPL_OMP, IMPL_MPI}
+
   run_local = args.suite in ("local", "all")
   run_mpi = args.suite in ("mpi", "all")
   py_reps = args.python_reps if args.python_reps else args.reps
@@ -447,13 +495,17 @@ def _build_jobs(args: argparse.Namespace) -> list[dict]:
   for sky in args.sky_models:
     for size in args.sizes:
       if run_local:
-        if not (args.skip_slow_python and size == "xlarge"):
+        if IMPL_PY in selected_impls and not (args.skip_slow_python and size == "xlarge"):
           jobs.append(job("local", IMPL_PY, sky, size, 1, 1, py_reps))
-        jobs.append(job("local", IMPL_CPP, sky, size, 1, 1, args.reps))
-        for n_threads in omp_counts:
-          jobs.append(job("local", IMPL_OMP, sky, size, 1, n_threads, args.reps))
+        if IMPL_CPP in selected_impls:
+          jobs.append(job("local", IMPL_CPP, sky, size, 1, 1, args.reps))
+        if IMPL_OMP in selected_impls:
+          for n_threads in omp_counts:
+            jobs.append(job("local", IMPL_OMP, sky, size, 1, n_threads, args.reps))
+        if IMPL_GPU in selected_impls:
+          jobs.append(job("local", IMPL_GPU, sky, size, 1, max_cpus, args.reps))
 
-      if run_mpi:
+      if run_mpi and IMPL_MPI in selected_impls:
         for ranks in args.mpi_ranks:
           omp_per_rank = max(1, max_cpus // ranks)
           jobs.append(job("mpi", IMPL_MPI, sky, size, ranks, omp_per_rank, args.reps))
@@ -471,6 +523,19 @@ def _job_env(job: dict) -> dict:
 
 
 def _run_orchestrator(args: argparse.Namespace) -> int:
+  if args.sizes is None:
+    ram_gb = detect_total_ram_gb()
+    if ram_gb is not None and ram_gb <= 9.0:
+      args.sizes = ["base", "medium"]
+      print(
+        f"[aviso] RAM física detectada: {ram_gb:.1f} GB (<= 9 GB). "
+        "Se limitan los tamaños por defecto a ['base', 'medium']; "
+        "ejecuta 'large' y 'xlarge' en las torretas del laboratorio para evitar paginación en disco (swapping).",
+        flush=True,
+      )
+    else:
+      args.sizes = ["base", "medium", "large", "xlarge"]
+
   out_dir: Path = args.output_dir
   out_dir.mkdir(parents=True, exist_ok=True)
   raw_csv = out_dir / RAW_CSV_NAME
@@ -612,7 +677,13 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--suite", choices=("local", "mpi", "all"), default="all")
   parser.add_argument(
     "--sizes", nargs="+", choices=("base", "medium", "large", "xlarge"),
-    default=["base", "medium", "large", "xlarge"],
+    default=None,
+    help="Tamaños a ejecutar (por defecto todos, o base/medium si RAM <= 9 GB).",
+  )
+  parser.add_argument(
+    "--impls", nargs="+", choices=ALL_IMPLS,
+    default=None,
+    help="Implementaciones a ejecutar (por defecto omite 4_GPU_Cpp).",
   )
   parser.add_argument(
     "--sky-models", nargs="+", choices=("isotropic", "anisotropic"),

@@ -1,17 +1,22 @@
 #include "thermal_kernel.h"
 #include "../include/hipatia_mpi.h"
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 #include <algorithm>
 
 // Sin -fopenmp los pragmas `omp` se ignoran a propósito: el código funciona en secuencial.
-#ifndef _OPENMP
+#ifdef _OPENMP
+#include <omp.h>
+#else
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
+static inline int omp_get_max_threads() { return 1; }
 #endif
 
 // Constantes físicas del simulador Hipatia
@@ -64,10 +69,11 @@ static void make_gather_layout(const Partition& p, size_t mult,
  * Transposición por bloques: src es rows x cols (fila-mayor), dst resulta cols x rows:
  * dst[c * rows + r] = src[r * cols + c]. Cada hilo escribe filas c distintas de dst.
  */
-static void transpose_copy(const double* src, int rows, int cols, double* dst) {
+static void transpose_copy(const double* src, int rows, int cols, double* dst, int thermal_threads) {
     const int B = 32;
     const int n_col_blocks = (cols + B - 1) / B;
-#pragma omp parallel for schedule(static)
+    (void)thermal_threads;
+#pragma omp parallel for schedule(static) if(thermal_threads > 1) num_threads(thermal_threads)
     for (int bc = 0; bc < n_col_blocks; ++bc) {
         const int c0 = bc * B;
         const int c1 = std::min(cols, c0 + B);
@@ -99,6 +105,36 @@ static int read_omp_min_n() {
 }
 
 /**
+ * Lee HIPATIA_THERMAL_THREADS.
+ * - No definida o <= 0 (salvo "auto"/"max") -> 1 (Thermal en secuencial para evitar contención
+ *   con Hipatia View y Rad).
+ * - "auto" / "max" -> omp_get_max_threads().
+ * - Entero k >= 1 -> k.
+ */
+static int read_thermal_threads() {
+    const char* s = std::getenv("HIPATIA_THERMAL_THREADS");
+    if (!s || !*s) return 1;
+    std::string val;
+    for (const char* p = s; *p; ++p) {
+        if (!std::isspace(static_cast<unsigned char>(*p))) {
+            val.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+        }
+    }
+    if (val.empty()) return 1;
+    if (val == "auto" || val == "max") {
+        const int m = omp_get_max_threads();
+        return (m > 0) ? m : 1;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(val.c_str(), &end, 10);
+    if (end == val.c_str() || errno == ERANGE || *end != '\0' || v <= 0 || v > INT_MAX) {
+        return 1;
+    }
+    return (int)v;
+}
+
+/**
  * Inversión de matriz general N x N mediante eliminación de Gauss-Jordan con pivoteo parcial.
  * Complejidad: O(N^3). Se ejecuta una sola vez al inicio de la simulación.
  *
@@ -109,7 +145,7 @@ static int read_omp_min_n() {
  * OpenMP: una única región paralela (if n >= 512) fuera del bucle `col`. Pivoteo, intercambio de
  * filas y normalización en `single`; eliminación de filas r != col con `omp for schedule(static)`.
  */
-static bool invert_matrix_gauss_jordan(int n, const double* A, double* inv) {
+static bool invert_matrix_gauss_jordan(int n, const double* A, double* inv, int thermal_threads) {
     const size_t w = 2 * (size_t)n;
     std::vector<double> aug((size_t)n * w);
 
@@ -122,8 +158,9 @@ static bool invert_matrix_gauss_jordan(int n, const double* A, double* inv) {
 
     const int w_i = (int)w;
     bool singular = false;
+    (void)thermal_threads;
 
-#pragma omp parallel if(n >= 512)
+#pragma omp parallel if(thermal_threads > 1 && n >= 512) num_threads(thermal_threads)
     {
         for (int col = 0; col < n; ++col) {
 #pragma omp single
@@ -246,9 +283,12 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
 
     // Punto de cruce espacial: por debajo de este nº de celdas LOCALES las barreras de OpenMP
     // cuestan más que el trabajo. Configurable con HIPATIA_THERMAL_OMP_MIN_N (0 = paralelo
-    // siempre, p. ej. para medir la penalización de las barreras en el tamaño base).
+    // siempre, p. ej. para medir la penalización de las barreras en el tamaño base) y
+    // HIPATIA_THERMAL_THREADS (por defecto 1).
     const int min_n = read_omp_min_n();
-    const bool par = (local_N >= min_n);
+    const int thermal_threads = read_thermal_threads();
+    const bool par = (thermal_threads > 1 && local_N >= min_n);
+    (void)thermal_threads;
     (void)par; // sin -fopenmp los pragmas se ignoran y `par` quedaría sin usar
 
     // 1. Construir F = FF * (eps[:, None] - 1.0) + I COMPLETA en cada rango (cada rango la necesita
@@ -258,7 +298,7 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
     std::vector<double> F((size_t)N * N);
     std::vector<double> FF_row_sums((size_t)local_N, 0.0); // solo filas locales (índice local)
 
-#pragma omp parallel for schedule(static) if(N >= min_n)
+#pragma omp parallel for schedule(static) if(thermal_threads > 1 && N >= min_n) num_threads(thermal_threads)
     for (int i = 0; i < N; ++i) {
         const double eps_minus_1 = in->emissivity[i] - 1.0;
         double row_sum = 0.0;
@@ -272,7 +312,7 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
 
     // Invertir F una única vez O(N^3) (redundante en cada rango, sin comunicación)
     std::vector<double> F_inv((size_t)N * N);
-    if (!invert_matrix_gauss_jordan(N, F.data(), F_inv.data())) {
+    if (!invert_matrix_gauss_jordan(N, F.data(), F_inv.data(), thermal_threads)) {
         return -2; // Fallo de inversión (uniforme en todos los rangos: F es idéntica)
     }
 
@@ -360,7 +400,7 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
         // Todos los hilos recorren los bucles escalares (k, iter) de forma idéntica; el trabajo
         // espacial se reparte con `omp for schedule(static)` (barrera implícita al final).
         // Las llamadas MPI las hace solo el hilo maestro (MPI_THREAD_FUNNELED), entre barreras.
-#pragma omp parallel if(par)
+#pragma omp parallel if(par) num_threads(thermal_threads)
         {
             // 1) Convolución CTF: memoria térmica de horas anteriores.
             //    k fuera, j dentro (stride-1 sobre celdas locales). Para cada celda j el orden de
@@ -599,13 +639,13 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
 
         auto gather_one = [&](std::vector<double>& local_buf, double* dst) {
             // Bloque propio [local_N][T] colocado en su posición global de G
-            transpose_copy(local_buf.data(), T, local_N, G.data() + (size_t)i_start * (size_t)T);
+            transpose_copy(local_buf.data(), T, local_N, G.data() + (size_t)i_start * (size_t)T, thermal_threads);
             std::vector<double>().swap(local_buf); // liberar el buffer local ya consumido
             MPI_Allgatherv(MPI_IN_PLACE, counts_out[(size_t)rank], MPI_DOUBLE,
                            G.data(), counts_out.data(), displs_out.data(),
                            MPI_DOUBLE, MPI_COMM_WORLD);
             // [N][T] -> [T][N]
-            transpose_copy(G.data(), N, T, dst);
+            transpose_copy(G.data(), N, T, dst, thermal_threads);
         };
 
         gather_one(buf_ti, out->temperature_indoor);
