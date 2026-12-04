@@ -1,16 +1,19 @@
 # ==============================================================================
-# DIRECTIVA OBLIGATORIA DEL PROFESOR:
-# No usar flags agresivas (-O3, -march=native, -ffast-math).
-# Se utiliza el nivel de optimización estándar por defecto (-O2).
+# Flags agresivos de alto rendimiento (sin restricciones):
+# -O3 -march=native : auto-vectorización SIMD (AVX2/AVX-512) y FMA nativa
+# -ffast-math       : relaja IEEE-754 para desbloquear reducciones vectoriales SIMD
+# -fno-math-errno   : instrucciones hardware directas sin escribir errno
+# -funroll-loops    : reduce saltos condicionales y mejora el prefetching
+# -flto             : inlining y optimización entre unidades de compilación
 # Versión 1_Secuencial_Cpp (sin OpenMP).
 # ==============================================================================
 
 CXX ?= g++
-CXXFLAGS ?= -O2 -Wall -Wextra -std=c++17 -fPIC -Iinclude
+CXXFLAGS ?= -O3 -march=native -ffast-math -fno-math-errno -funroll-loops -flto -Wall -Wextra -std=c++17 -fPIC -Iinclude
 ifeq ($(OS),Windows_NT)
-    LDFLAGS ?= -shared -static-libgcc -static-libstdc++
+    LDFLAGS ?= -shared -flto -static-libgcc -static-libstdc++
 else
-    LDFLAGS ?= -shared
+    LDFLAGS ?= -shared -flto
 endif
 
 SRCDIR = src

@@ -14,8 +14,14 @@
 // Sin -fopenmp los pragmas `omp` se ignoran a propósito: el código funciona en secuencial.
 #ifdef _OPENMP
 #include <omp.h>
+#if _OPENMP >= 202011
+#define HIPATIA_OMP_MASKED _Pragma("omp masked")
+#else
+#define HIPATIA_OMP_MASKED _Pragma("omp master")
+#endif
 #else
 #pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#define HIPATIA_OMP_MASKED
 static inline int omp_get_max_threads() { return 1; }
 #endif
 
@@ -106,22 +112,22 @@ static int read_omp_min_n() {
 
 /**
  * Lee HIPATIA_THERMAL_THREADS.
- * - No definida o <= 0 (salvo "auto"/"max") -> 1 (Thermal en secuencial para evitar contención
- *   con Hipatia View y Rad).
- * - "auto" / "max" -> omp_get_max_threads().
- * - Entero k >= 1 -> k.
+ * - No definida o "auto" / "max" -> omp_get_max_threads() (ejecución por fases sin contención).
+ * - Entero k >= 1 -> k; si <= 0 -> 1.
  */
 static int read_thermal_threads() {
     const char* s = std::getenv("HIPATIA_THERMAL_THREADS");
-    if (!s || !*s) return 1;
+    if (!s || !*s) {
+        const int m = omp_get_max_threads();
+        return (m > 0) ? m : 1;
+    }
     std::string val;
     for (const char* p = s; *p; ++p) {
         if (!std::isspace(static_cast<unsigned char>(*p))) {
             val.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
         }
     }
-    if (val.empty()) return 1;
-    if (val == "auto" || val == "max") {
+    if (val.empty() || val == "auto" || val == "max") {
         const int m = omp_get_max_threads();
         return (m > 0) ? m : 1;
     }
@@ -372,41 +378,35 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
     std::vector<double> temp_indoor_old((size_t)local_N, in->indoor_air_temperature[0]);
     std::vector<double> temp_indoor_old_old((size_t)local_N, in->indoor_air_temperature[0]);
 
-    // Bucle anual de simulación (T = 8761 pasos). SECUENCIAL: dependencia temporal estricta
-    // (ventana CTF y predictores). Todos los rangos avanzan en lockstep; solo se paralelizan los
-    // bucles espaciales dentro de cada paso. La convolución CTF solo depende de la propia celda,
-    // por lo que no hay que intercambiar históricos entre rangos.
-    for (int step = 0; step < T; ++step) {
-        const double Tinf_o = in->outdoor_air_temperature[step];
-        const double Tinf_i = in->indoor_air_temperature[step];
-        const int h = (step < num_roots) ? step : num_roots;
+    // Bucle anual de simulación (T = 8761 pasos). SECUENCIAL en tiempo, con una ÚNICA región
+    // paralela externa para evitar crear/destruir hilos en cada uno de los 8.761 pasos.
+    int* const cf = conv_flags.data();
+    int* const gf = glob_flags.data();
+    int iter_count = 0;
 
-        const size_t step_off = (size_t)step * (size_t)local_N;
-        double* cur_temp_out = to_l + step_off;
-        double* cur_temp_in = ti_l + step_off;
-        double* cur_flux_out = qo_l + step_off;
-        double* cur_flux_in = qi_l + step_off;
-        double* cur_rad_flux = rf_l + step_off;
-        double* cur_long_rad = lr_l + step_off;
-        double* cur_radiosity = rd_l + step_off;
-
-        // Estado compartido entre los hilos de la región del paso horario
-        std::fill(conv_flags.begin(), conv_flags.end(), 1);
-        int* const cf = conv_flags.data();
-        int* const gf = glob_flags.data();
-        int iter_count = 0;
-
-        // Una única región paralela por paso horario (equipo de 1 hilo si local_N < min_n).
-        // Todos los hilos recorren los bucles escalares (k, iter) de forma idéntica; el trabajo
-        // espacial se reparte con `omp for schedule(static)` (barrera implícita al final).
-        // Las llamadas MPI las hace solo el hilo maestro (MPI_THREAD_FUNNELED), entre barreras.
 #pragma omp parallel if(par) num_threads(thermal_threads)
-        {
+    {
+        for (int step = 0; step < T; ++step) {
+            const double Tinf_o = in->outdoor_air_temperature[step];
+            const double Tinf_i = in->indoor_air_temperature[step];
+            const int h = (step < num_roots) ? step : num_roots;
+
+            const size_t step_off = (size_t)step * (size_t)local_N;
+            double* cur_temp_out = to_l + step_off;
+            double* cur_temp_in = ti_l + step_off;
+            double* cur_flux_out = qo_l + step_off;
+            double* cur_flux_in = qi_l + step_off;
+            double* cur_rad_flux = rf_l + step_off;
+            double* cur_long_rad = lr_l + step_off;
+            double* cur_radiosity = rd_l + step_off;
+
+            HIPATIA_OMP_MASKED
+            {
+                for (int k = 0; k < MAX_FIXED_POINT_ITERS; ++k) cf[k] = 1;
+                iter_count = 0;
+            }
+
             // 1) Convolución CTF: memoria térmica de horas anteriores.
-            //    k fuera, j dentro (stride-1 sobre celdas locales). Para cada celda j el orden de
-            //    suma sobre k es el mismo que en secuencial -> resultado idéntico bit a bit.
-            //    schedule(static) asigna el mismo j al mismo hilo en todos los bucles de la región,
-            //    por lo que no hacen falta barreras entre los distintos k (nowait).
             {
                 double* __restrict hi = history_indoor.data();
                 double* __restrict ho = history_outdoor.data();
@@ -418,9 +418,7 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                 }
 
                 for (int k = 0; k < h; ++k) {
-                    // Coeficientes: layout [num_coeff][N] con índice global de celda (i_start + j)
                     const size_t coeff_off = (size_t)(num_coeff - h + k) * N + (size_t)i_start;
-                    // Históricos: layout local [T][local_N]
                     const size_t hist_off = (size_t)(step - h + k) * (size_t)local_N;
 
                     const double* __restrict ca = in->coeff_a_ctf_flip + coeff_off;
@@ -441,8 +439,7 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                 }
             }
 
-            // 2) Predictor lineal para la primera estimación
-            //    (su barrera final también garantiza que la convolución CTF ha terminado)
+            // 2) Predictor lineal para la primera estimación (barrera implícita al final)
 #pragma omp for schedule(static)
             for (int j = 0; j < local_N; ++j) {
                 cur_temp_out[j] = 2.0 * temp_old[j] - temp_old_old[j];
@@ -453,11 +450,12 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
 
             // Bucle iterativo de punto fijo (hasta MAX_FIXED_POINT_ITERS iteraciones)
             for (int iter = 0; iter < MAX_FIXED_POINT_ITERS; ++iter) {
-#pragma omp master
-                iter_count = iter + 1; // solo se lee tras la región paralela (sin barrera aquí)
+                HIPATIA_OMP_MASKED
+                {
+                    iter_count = iter + 1;
+                }
 
-                // 3) Radiosidad de onda larga: Ebs_o de las celdas locales, escrito en su
-                //    posición global de Ebs_o (listo para Allgatherv in-place)
+                // 3) Radiosidad de onda larga
 #pragma omp for schedule(static)
                 for (int j = 0; j < local_N; ++j) {
                     const int gj = i_start + j;
@@ -469,10 +467,8 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                                       + in->ground_irradiance_eps[(size_t)step * N + gj];
                 }
 
-                // Sincronización de Ebs_o (N elementos). La barrera del `omp for` anterior
-                // garantiza que todos los hilos han escrito su parte.
                 if (use_mpi) {
-#pragma omp master
+                    HIPATIA_OMP_MASKED
                     {
                         MPI_Allgatherv(MPI_IN_PLACE, counts_vec[(size_t)rank], MPI_DOUBLE,
                                        Ebs_o.data(), counts_vec.data(), displs_vec.data(),
@@ -481,7 +477,7 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
 #pragma omp barrier
                 }
 
-                // J_local = F_inv[filas locales] * Ebs_o  (producto escalar con 4 acumuladores)
+                // J_local = F_inv[filas locales] * Ebs_o
 #pragma omp for schedule(static)
                 for (int i = 0; i < local_N; ++i) {
                     const int gi = i_start + i;
@@ -490,9 +486,8 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                     cur_radiosity[i] = sum_J;
                 }
 
-                // Sincronización de J (N elementos)
                 if (use_mpi) {
-#pragma omp master
+                    HIPATIA_OMP_MASKED
                     {
                         MPI_Allgatherv(MPI_IN_PLACE, counts_vec[(size_t)rank], MPI_DOUBLE,
                                        J.data(), counts_vec.data(), displs_vec.data(),
@@ -501,20 +496,14 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
 #pragma omp barrier
                 }
 
-                // Bucle fusionado por celda local i. Cada celda solo usa su propio índice y
-                // vectores ya completos tras la barrera anterior (J, history_*), así que se
-                // fusionan: FF_J, flujo radiante, balance convectivo-radiativo + conducción CTF,
-                // error relativo y copia a old_*_iter. El orden de operaciones por celda es el
-                // mismo que antes.
-                int local_ok = 1; // privado de cada hilo
+                // Bucle fusionado por celda local i.
+                int local_ok = 1;
 #pragma omp for schedule(static) nowait
                 for (int i = 0; i < local_N; ++i) {
                     const int gi = i_start + i;
 
-                    // FF_J = FF * J  (producto escalar con 4 acumuladores)
                     const double ff_j = dot_unrolled4(&in->view_factor_matrix[(size_t)gi * N], J.data(), N);
 
-                    // qrdl_o = -( J[i] * FF_row_sums[i] - FF_J[i] )
                     const double qrdl = -(J[(size_t)gi] * FF_row_sums[(size_t)i] - ff_j);
                     cur_long_rad[i] = qrdl;
                     cur_rad_flux[i] = in->solar_global_irradiance[(size_t)step * N + gi] + qrdl;
@@ -543,7 +532,7 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                     cur_flux_in[i] = ca0 * Ts_i - cb0 * Ts_o + history_indoor[i];
                     cur_flux_out[i] = cb0 * Ts_i + cc0 * Ts_o + history_outdoor[i];
 
-                    // 5) Criterio de parada: error relativo < 0.05% (reducción AND sin carreras)
+                    // 5) Criterio de parada: error relativo < 0.05%
                     double den_o = std::fabs(cur_temp_out[i]);
                     if (den_o < 1e-10) den_o = 1e-10;
                     double den_i = std::fabs(cur_temp_in[i]);
@@ -559,24 +548,17 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                         local_ok = 0;
                     }
 
-                    // Copia a old_*_iter (si converge se hace break y estos buffers no se vuelven a
-                    // leer: el predictor los reinicializa en el paso siguiente)
                     old_outdoor_iter[i] = cur_temp_out[i];
                     old_indoor_iter[i] = cur_temp_in[i];
                 }
 
-                // Reducción AND intra-rango sin carreras: cada hilo anota su resultado (todos
-                // escriben el mismo 0)
                 if (!local_ok) {
 #pragma omp atomic write
                     cf[iter] = 0;
                 }
 #pragma omp barrier
-                // Tras la barrera todos ven la misma bandera local; nadie la vuelve a escribir.
                 if (use_mpi) {
-                    // Convergencia global: todos los rangos salen del punto fijo en la misma
-                    // iteración exacta.
-#pragma omp master
+                    HIPATIA_OMP_MASKED
                     {
                         int local_all_conv = cf[iter];
                         int global_all_conv = 1;
@@ -585,16 +567,42 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                     }
 #pragma omp barrier
                     if (gf[iter] != 0) {
-                        break; // decisión uniforme para todos los hilos y rangos
+                        break;
                     }
                 } else {
                     if (cf[iter] != 0) {
-                        break; // decisión uniforme para todos los hilos
+                        break;
                     }
                 }
             }
 
-            // Desplazar estados previos para el siguiente paso horario
+            HIPATIA_OMP_MASKED
+            {
+                const bool converged = use_mpi ? (gf[iter_count - 1] != 0) : (cf[iter_count - 1] != 0);
+                out->number_iterations[step] = iter_count;
+                if (converged) {
+                    out->convergence_indoor[step] = 1;
+                    out->convergence_outdoor[step] = 1;
+                } else {
+                    int conv_in = 1;
+                    int conv_out = 1;
+                    for (int j = 0; j < local_N; ++j) {
+                        if (relative_error_indoor[(size_t)j] >= 0.05) conv_in = 0;
+                        if (relative_error_outdoor[(size_t)j] >= 0.05) conv_out = 0;
+                    }
+                    if (use_mpi) {
+                        int loc[2] = {conv_in, conv_out};
+                        int glob[2] = {1, 1};
+                        MPI_Allreduce(loc, glob, 2, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
+                        conv_in = glob[0];
+                        conv_out = glob[1];
+                    }
+                    out->convergence_indoor[step] = conv_in ? 1 : 0;
+                    out->convergence_outdoor[step] = conv_out ? 1 : 0;
+                }
+            }
+
+            // Desplazar estados previos para el siguiente paso horario (barrera implícita al final)
 #pragma omp for schedule(static)
             for (int j = 0; j < local_N; ++j) {
                 temp_old_old[j] = temp_old[j];
@@ -602,35 +610,8 @@ int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out
                 temp_indoor_old_old[j] = temp_indoor_old[j];
                 temp_indoor_old[j] = cur_temp_in[j];
             }
-        } // fin de la región paralela del paso horario
-
-        // Si el bucle terminó por break, la bandera de la última iteración vale 1; si agotó las
-        // iteraciones sin converger, vale 0 (global con MPI, local sin MPI).
-        const bool converged = use_mpi ? (gf[iter_count - 1] != 0) : (cf[iter_count - 1] != 0);
-
-        out->number_iterations[step] = iter_count;
-        if (converged) {
-            out->convergence_indoor[step] = 1;
-            out->convergence_outdoor[step] = 1;
-        } else {
-            int conv_in = 1;
-            int conv_out = 1;
-            for (int j = 0; j < local_N; ++j) {
-                if (relative_error_indoor[(size_t)j] >= 0.05) conv_in = 0;
-                if (relative_error_outdoor[(size_t)j] >= 0.05) conv_out = 0;
-            }
-            if (use_mpi) {
-                // `converged` es uniforme en todos los rangos, así que todos entran aquí a la vez
-                int loc[2] = {conv_in, conv_out};
-                int glob[2] = {1, 1};
-                MPI_Allreduce(loc, glob, 2, MPI_INT, MPI_LAND, MPI_COMM_WORLD);
-                conv_in = glob[0];
-                conv_out = glob[1];
-            }
-            out->convergence_indoor[step] = conv_in ? 1 : 0;
-            out->convergence_outdoor[step] = conv_out ? 1 : 0;
         }
-    }
+    } // fin de la única región paralela anual
 
     // Ensamblado final único: [T][local_N] -> [local_N][T] -> Allgatherv -> [N][T] -> [T][N].
     // Con world_size == 1 los resultados ya están en `out` en su disposición definitiva.

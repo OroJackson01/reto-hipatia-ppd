@@ -7,8 +7,14 @@ aplicando 1 warm-up descartado y N repeticiones (por defecto 3).
 Implementaciones medidas:
   0_Secuencial_Python  -> Python tal cual (NumPy puede paralelizar por debajo en sus matmul)
   1_Secuencial_Cpp     -> C++ secuencial (1 hilo)
-  2_OpenMP_Cpp         -> C++ + OpenMP con OMP_NUM_THREADS = nº de CPUs detectado
-  3_MPI_Cpp            -> C++ + MPI + OpenMP (hilos por rank = CPUs // ranks)
+  2_OpenMP_Cpp         -> C++ + OpenMP, barrido de hilos 1, 2, 4, 8 y 12 (curva de Amdahl)
+
+Por defecto: cielos isotropic y anisotropic; tamaños base, medium, large y xlarge.
+Cada repetición guarda el total y el tiempo de los 3 modelos (view, rad, thermal).
+Salidas: raw_benchmarks.csv, summary_benchmarks.csv, amdahl_omp.csv (+ amdahl_omp_<cielo>.png
+si matplotlib está instalado).
+
+La parte MPI + OpenMP está en run_benchmarks_mpi.py.
 """
 
 from __future__ import annotations
@@ -55,7 +61,6 @@ DLL_DIRS_PYTHON_64 = [MINGW64_BIN, MSYS2_UCRT64_BIN, MSYS2_MINGW64_BIN, MSMPI_BI
 DLL_DIRS_PYTHON_32 = [MINGW32_BIN, MINGW_OLD_BIN, MSMPI_BIN]
 
 # Ejecutables (nombre o ruta completa)
-MPIEXEC = "mpiexec"
 GXX = "g++"
 
 # Módulos Python del proyecto que importa el worker
@@ -72,11 +77,12 @@ if str(REPO_ROOT) not in sys.path:
 IMPL_PY = "0_Secuencial_Python"
 IMPL_CPP = "1_Secuencial_Cpp"
 IMPL_OMP = "2_OpenMP_Cpp"
-IMPL_MPI = "3_MPI_Cpp"
-IMPL_GPU = "4_GPU_Cpp"
-ALL_IMPLS = (IMPL_PY, IMPL_CPP, IMPL_OMP, IMPL_MPI, IMPL_GPU)
+ALL_IMPLS = (IMPL_PY, IMPL_CPP, IMPL_OMP)
 PY_IMPLS = (IMPL_PY,)
 DEFAULT_REPS = 3
+DEFAULT_SIZES = ("base", "medium", "large", "xlarge")
+DEFAULT_OMP_THREADS = (1, 2, 4, 8, 12)
+AMDAHL_CSV_NAME = "amdahl_omp.csv"
 
 RAW_FIELDS = [
   "timestamp",
@@ -288,8 +294,6 @@ def _run_worker(args: argparse.Namespace) -> int:
         f"La implementación nativa '{args.impl}' no pudo cargar libhipatia_native.dll/.so"
       )
 
-  rank = int(os.environ.get("PMI_RANK", os.environ.get("OMPI_COMM_WORLD_RANK", "0")))
-
   orig_geom = exec_mod.run_geometry_model
   orig_rad = exec_mod.run_radiation_model
   orig_therm = exec_mod.run_thermal_model
@@ -330,14 +334,14 @@ def _run_worker(args: argparse.Namespace) -> int:
     exec_mod.execute_models(inputs)
     t_total = time.perf_counter() - t0
 
-    if it >= args.warmup and rank == 0:
+    if it >= args.warmup:
       row = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "suite": args.suite,
+        "suite": "local",
         "impl": args.impl,
         "sky_model": args.sky_model,
         "problem_size": args.problem_size,
-        "mpi_ranks": args.worker_mpi_ranks,
+        "mpi_ranks": 1,
         "omp_threads": args.worker_omp_threads,
         "rep_id": it - args.warmup + 1,
         "t_total_s": round(t_total, 6),
@@ -429,7 +433,7 @@ def compute_summary(raw_csv: Path, summary_csv: Path) -> list[dict]:
       lang_gain = ""
       t_py = py_ref.get((sky, size))
       t_cpp1 = cpp1_ref.get((sky, size)) or omp1_ref.get((sky, size))
-      if t_py and t_cpp1 and t_cpp1 > 0 and impl in (IMPL_CPP, IMPL_OMP, IMPL_MPI):
+      if t_py and t_cpp1 and t_cpp1 > 0 and impl in (IMPL_CPP, IMPL_OMP):
         lang_gain = f"{t_py / t_cpp1:.4f}" if impl != IMPL_CPP else f"{t_py / t_med:.4f}"
 
       # Speedup paralelo real: S_N = T_C++_1h / T_C++_Nh (numerador siempre C++ en 1 hilo)
@@ -439,8 +443,8 @@ def compute_summary(raw_csv: Path, summary_csv: Path) -> list[dict]:
       if impl == IMPL_CPP:
         speedup = "1.0000"
         eff = "1.0000"
-      elif impl in (IMPL_OMP, IMPL_MPI):
-        workers = threads if impl == IMPL_OMP else ranks * threads
+      elif impl == IMPL_OMP:
+        workers = threads
         if base_t and t_med > 0 and workers > 0:
           s_n = base_t / t_med
           speedup = f"{s_n:.4f}"
@@ -473,42 +477,179 @@ def compute_summary(raw_csv: Path, summary_csv: Path) -> list[dict]:
   return out_rows
 
 
+SIZE_ORDER = ("base", "medium", "large", "xlarge")
+AMDAHL_METRICS = {
+  "total": "t_total_s",
+  "view": "t_view_s",
+  "rad": "t_rad_s",
+  "thermal": "t_thermal_s",
+}
+AMDAHL_FIELDS = [
+  "sky_model",
+  "problem_size",
+  "metric",
+  "omp_threads",
+  "n_reps",
+  "t_median_s",
+  "speedup",
+  "efficiency",
+  "karp_flatt",
+  "serial_fraction_fit",
+  "speedup_amdahl_fit",
+]
+
+
+def _fit_serial_fraction(points: list[tuple[int, float]]) -> float | None:
+  """Fracción serie f de la ley de Amdahl, S(N) = 1 / (f + (1 - f) / N), ajustada por mínimos cuadrados.
+
+  Con x = 1/N e y = 1/S se cumple y - x = f * (1 - x), de donde f sale en forma cerrada.
+  """
+  num = 0.0
+  den = 0.0
+  for n, s in points:
+    if n <= 1 or s <= 0:
+      continue
+    x = 1.0 / n
+    y = 1.0 / s
+    num += (y - x) * (1.0 - x)
+    den += (1.0 - x) ** 2
+  if den == 0.0:
+    return None
+  return min(1.0, max(0.0, num / den))
+
+
+def compute_amdahl(raw_csv: Path, out_csv: Path) -> list[dict]:
+  """Curva de Amdahl de 2_OpenMP_Cpp: speedup respecto a OpenMP con 1 hilo.
+
+  Se calcula para el total y para cada uno de los 3 modelos (view, rad, thermal), con la
+  eficiencia, la métrica de Karp-Flatt y el ajuste de la fracción serie de la ley de Amdahl.
+  """
+  if not raw_csv.exists():
+    return []
+
+  samples: dict[tuple[str, str, int], dict[str, list[float]]] = {}
+  with raw_csv.open("r", newline="", encoding="utf-8") as f:
+    for row in csv.DictReader(f):
+      if row["impl"] != IMPL_OMP:
+        continue
+      key = (row["sky_model"], row["problem_size"], int(row["omp_threads"]))
+      bucket = samples.setdefault(key, {m: [] for m in AMDAHL_METRICS})
+      for metric, col in AMDAHL_METRICS.items():
+        bucket[metric].append(float(row[col]))
+
+  medians = {key: {m: statistics.median(v) for m, v in b.items()} for key, b in samples.items()}
+
+  def size_key(pair: tuple[str, str]) -> tuple[str, int]:
+    sky, size = pair
+    return (sky, SIZE_ORDER.index(size) if size in SIZE_ORDER else len(SIZE_ORDER))
+
+  out_rows: list[dict] = []
+  for sky, size in sorted({(k[0], k[1]) for k in medians}, key=size_key):
+    threads_list = sorted(k[2] for k in medians if k[0] == sky and k[1] == size)
+    if 1 not in threads_list:
+      continue  # sin la referencia de 1 hilo no hay speedup que calcular
+
+    for metric in AMDAHL_METRICS:
+      t1 = medians[(sky, size, 1)][metric]
+      if t1 <= 0:
+        continue
+      speedups = {
+        n: t1 / medians[(sky, size, n)][metric]
+        for n in threads_list
+        if medians[(sky, size, n)][metric] > 0
+      }
+      f_fit = _fit_serial_fraction(list(speedups.items()))
+
+      for n in threads_list:
+        s = speedups.get(n)
+        if s is None:
+          continue
+        out_rows.append({
+          "sky_model": sky,
+          "problem_size": size,
+          "metric": metric,
+          "omp_threads": n,
+          "n_reps": len(samples[(sky, size, n)][metric]),
+          "t_median_s": f"{medians[(sky, size, n)][metric]:.6f}",
+          "speedup": f"{s:.4f}",
+          "efficiency": f"{s / n:.4f}",
+          "karp_flatt": f"{(1.0 / s - 1.0 / n) / (1.0 - 1.0 / n):.4f}" if n > 1 else "",
+          "serial_fraction_fit": f"{f_fit:.4f}" if f_fit is not None else "",
+          "speedup_amdahl_fit": f"{1.0 / (f_fit + (1.0 - f_fit) / n):.4f}" if f_fit is not None else "",
+        })
+
+  with out_csv.open("w", newline="", encoding="utf-8") as f:
+    writer = csv.DictWriter(f, fieldnames=AMDAHL_FIELDS)
+    writer.writeheader()
+    writer.writerows(out_rows)
+  return out_rows
+
+
+def plot_amdahl(rows: list[dict], out_dir: Path) -> list[Path] | None:
+  """Una figura por modelo de cielo (un panel por tamaño). Devuelve None si no hay matplotlib."""
+  try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+  except ImportError:
+    return None
+
+  paths: list[Path] = []
+  for sky in sorted({r["sky_model"] for r in rows}):
+    sizes = [s for s in SIZE_ORDER if any(r["sky_model"] == sky and r["problem_size"] == s for r in rows)]
+    if not sizes:
+      continue
+    fig, axes = plt.subplots(1, len(sizes), figsize=(4.4 * len(sizes), 4.0), squeeze=False)
+    for ax, size in zip(axes[0], sizes):
+      sel = [r for r in rows if r["sky_model"] == sky and r["problem_size"] == size]
+      threads = sorted({int(r["omp_threads"]) for r in sel})
+      for metric in AMDAHL_METRICS:
+        pts = sorted((int(r["omp_threads"]), float(r["speedup"])) for r in sel if r["metric"] == metric)
+        if pts:
+          ax.plot(*zip(*pts), marker="o", label=metric)
+      fit = sorted(
+        (int(r["omp_threads"]), float(r["speedup_amdahl_fit"]))
+        for r in sel if r["metric"] == "total" and r["speedup_amdahl_fit"] != ""
+      )
+      if fit:
+        f_val = next(float(r["serial_fraction_fit"]) for r in sel if r["metric"] == "total" and r["serial_fraction_fit"] != "")
+        ax.plot(*zip(*fit), "--", color="black", label=f"Amdahl (f={f_val:.3f})")
+      ax.plot(threads, threads, ":", color="gray", label="ideal")
+      ax.set_title(f"{sky} - {size}")
+      ax.set_xlabel("hilos OpenMP")
+      ax.set_ylabel("speedup vs 1 hilo")
+      ax.set_xticks(threads)
+      ax.grid(alpha=0.3)
+      ax.legend(fontsize=8)
+    fig.tight_layout()
+    path = out_dir / f"amdahl_omp_{sky}.png"
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    paths.append(path)
+  return paths
+
+
 def _build_jobs(args: argparse.Namespace) -> list[dict]:
   jobs: list[dict] = []
-  max_cpus = detect_cpu_count()
-  # Por defecto OpenMP usa TODOS los procesadores detectados; --omp-threads permite un barrido.
-  omp_counts = args.omp_threads if args.omp_threads else [max_cpus]
-
-  # 4_GPU_Cpp queda excluida por defecto salvo que se pase explícitamente en --impls.
-  selected_impls = set(args.impls) if args.impls is not None else {IMPL_PY, IMPL_CPP, IMPL_OMP, IMPL_MPI}
-
-  run_local = args.suite in ("local", "all")
-  run_mpi = args.suite in ("mpi", "all")
+  selected_impls = set(args.impls) if args.impls is not None else set(ALL_IMPLS)
+  omp_counts = sorted(set(args.omp_threads))
   py_reps = args.python_reps if args.python_reps else args.reps
 
-  def job(suite, impl, sky, size, ranks, threads, reps):
+  def job(impl, sky, size, threads, reps):
     return {
-      "suite": suite, "impl": impl, "sky_model": sky,
-      "problem_size": size, "mpi_ranks": ranks, "omp_threads": threads, "reps": reps,
+      "suite": "local", "impl": impl, "sky_model": sky,
+      "problem_size": size, "mpi_ranks": 1, "omp_threads": threads, "reps": reps,
     }
 
   for sky in args.sky_models:
     for size in args.sizes:
-      if run_local:
-        if IMPL_PY in selected_impls and not (args.skip_slow_python and size == "xlarge"):
-          jobs.append(job("local", IMPL_PY, sky, size, 1, 1, py_reps))
-        if IMPL_CPP in selected_impls:
-          jobs.append(job("local", IMPL_CPP, sky, size, 1, 1, args.reps))
-        if IMPL_OMP in selected_impls:
-          for n_threads in omp_counts:
-            jobs.append(job("local", IMPL_OMP, sky, size, 1, n_threads, args.reps))
-        if IMPL_GPU in selected_impls:
-          jobs.append(job("local", IMPL_GPU, sky, size, 1, max_cpus, args.reps))
-
-      if run_mpi and IMPL_MPI in selected_impls:
-        for ranks in args.mpi_ranks:
-          omp_per_rank = max(1, max_cpus // ranks)
-          jobs.append(job("mpi", IMPL_MPI, sky, size, ranks, omp_per_rank, args.reps))
+      if IMPL_PY in selected_impls and not (args.skip_slow_python and size == "xlarge"):
+        jobs.append(job(IMPL_PY, sky, size, 1, py_reps))
+      if IMPL_CPP in selected_impls:
+        jobs.append(job(IMPL_CPP, sky, size, 1, args.reps))
+      if IMPL_OMP in selected_impls:
+        for n_threads in omp_counts:
+          jobs.append(job(IMPL_OMP, sky, size, n_threads, args.reps))
 
   return jobs
 
@@ -523,30 +664,33 @@ def _job_env(job: dict) -> dict:
 
 
 def _run_orchestrator(args: argparse.Namespace) -> int:
-  if args.sizes is None:
-    ram_gb = detect_total_ram_gb()
-    if ram_gb is not None and ram_gb <= 9.0:
-      args.sizes = ["base", "medium"]
-      print(
-        f"[aviso] RAM física detectada: {ram_gb:.1f} GB (<= 9 GB). "
-        "Se limitan los tamaños por defecto a ['base', 'medium']; "
-        "ejecuta 'large' y 'xlarge' en las torretas del laboratorio para evitar paginación en disco (swapping).",
-        flush=True,
-      )
-    else:
-      args.sizes = ["base", "medium", "large", "xlarge"]
+  max_cpus = detect_cpu_count()
+  ram_gb = detect_total_ram_gb()
+  if ram_gb is not None and ram_gb <= 9.0 and any(s in ("large", "xlarge") for s in args.sizes):
+    print(
+      f"[aviso] RAM física detectada: {ram_gb:.1f} GB (<= 9 GB) y se van a ejecutar 'large'/'xlarge': "
+      "puede haber paginación en disco (swapping) y los tiempos no serían fiables.",
+      flush=True,
+    )
+  if args.omp_threads and max(args.omp_threads) > max_cpus:
+    print(
+      f"[aviso] Se pide hasta {max(args.omp_threads)} hilos pero solo hay {max_cpus} procesadores lógicos: "
+      "los puntos con más hilos que CPUs estarán sobresuscritos y deformarán la curva de Amdahl.",
+      flush=True,
+    )
 
   out_dir: Path = args.output_dir
   out_dir.mkdir(parents=True, exist_ok=True)
   raw_csv = out_dir / RAW_CSV_NAME
   summary_csv = out_dir / SUMMARY_CSV_NAME
+  amdahl_csv = out_dir / AMDAHL_CSV_NAME
 
   jobs = _build_jobs(args)
   if not jobs:
     print("No hay trabajos que ejecutar.")
     return 0
 
-  print(f"CPUs detectadas: {detect_cpu_count()}  ->  OpenMP usará "
+  print(f"CPUs detectadas: {max_cpus}  ->  OpenMP barrerá "
         f"{sorted({j['omp_threads'] for j in jobs if j['impl'] == IMPL_OMP})} hilos")
 
   failed: list[str] = []
@@ -557,10 +701,6 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
       print(f"\n[preflight] Se omiten: {', '.join(sorted(bad_impls))}\n", file=sys.stderr, flush=True)
       failed.extend(f"preflight {i}" for i in sorted(bad_impls))
       jobs = [j for j in jobs if j["impl"] not in bad_impls]
-  if any(j["suite"] == "mpi" for j in jobs) and shutil.which(MPIEXEC) is None:
-    print(f"ERROR: no encuentro {MPIEXEC} en PATH; se omiten los trabajos MPI.", file=sys.stderr, flush=True)
-    failed.append("mpiexec ausente")
-    jobs = [j for j in jobs if j["suite"] != "mpi"]
   if not jobs:
     return 1
 
@@ -576,33 +716,26 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
     interrupted = False
     for idx, job in enumerate(jobs, start=1):
       print(
-        f"[{idx}/{len(jobs)}] suite={job['suite']} impl={job['impl']} "
+        f"[{idx}/{len(jobs)}] impl={job['impl']} "
         f"sky={job['sky_model']} size={job['problem_size']} "
-        f"ranks={job['mpi_ranks']} threads={job['omp_threads']} "
-        f"(warmup=1, reps={job['reps']})",
+        f"threads={job['omp_threads']} "
+        f"(warmup={args.warmup}, reps={job['reps']})",
         flush=True,
       )
 
       env = _job_env(job)
 
-      worker_cmd = [
+      cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
         "--worker",
-        "--suite", job["suite"],
         "--impl", job["impl"],
         "--sky-model", job["sky_model"],
         "--problem-size", job["problem_size"],
-        "--worker-mpi-ranks", str(job["mpi_ranks"]),
         "--worker-omp-threads", str(job["omp_threads"]),
         "--reps", str(job["reps"]),
         "--warmup", str(args.warmup),
       ]
-
-      if job["suite"] == "mpi":
-        cmd = [MPIEXEC, "-n", str(job["mpi_ranks"])] + worker_cmd
-      else:
-        cmd = worker_cmd
 
       proc = None
       try:
@@ -652,18 +785,41 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
         if other_lines:
           print("\n".join(other_lines), file=sys.stderr, flush=True)
         print(f"ERROR: subproceso terminó con código {rc}", file=sys.stderr, flush=True)
-        failed.append(f"{job['impl']} {job['sky_model']} {job['problem_size']}")
+        failed.append(f"{job['impl']} {job['sky_model']} {job['problem_size']} {job['omp_threads']}h")
         continue  # no abortar toda la suite por un fallo
 
   rows = compute_summary(raw_csv, summary_csv)
   if rows:
     print("\nResumen (medias en s):")
-    print(f"  {'impl':<22}{'sky':<12}{'size':<8}{'rk':>3}{'thr':>5}{'total':>10}{'view':>9}{'rad':>9}{'thermal':>9}")
+    print(f"  {'impl':<22}{'sky':<12}{'size':<8}{'thr':>5}{'total':>10}{'view':>9}{'rad':>9}{'thermal':>9}{'speedup':>9}")
     for r in rows:
-      print(f"  {r['impl']:<22}{r['sky_model']:<12}{r['problem_size']:<8}{r['mpi_ranks']:>3}{r['omp_threads']:>5}"
+      print(f"  {r['impl']:<22}{r['sky_model']:<12}{r['problem_size']:<8}{r['omp_threads']:>5}"
             f"{float(r['t_total_mean']):>10.3f}{float(r['t_view_mean']):>9.3f}"
-            f"{float(r['t_rad_mean']):>9.3f}{float(r['t_thermal_mean']):>9.3f}")
+            f"{float(r['t_rad_mean']):>9.3f}{float(r['t_thermal_mean']):>9.3f}"
+            f"{r['speedup_parallel']:>9}")
+
+  amdahl_rows = compute_amdahl(raw_csv, amdahl_csv)
+  plots: list[Path] | None = []
+  if amdahl_rows:
+    print("\nCurva de Amdahl OpenMP (speedup del total vs OpenMP con 1 hilo):")
+    curves: dict[tuple[str, str], list[dict]] = {}
+    for r in amdahl_rows:
+      if r["metric"] == "total":
+        curves.setdefault((r["sky_model"], r["problem_size"]), []).append(r)
+    for (sky, size), rs in curves.items():
+      curve = "  ".join(f"{r['omp_threads']}h:{float(r['speedup']):.2f}x" for r in rs)
+      f_fit = rs[0]["serial_fraction_fit"]
+      extra = f"   f_serie={float(f_fit):.3f}" if f_fit != "" else ""
+      print(f"  {sky:<12}{size:<8}{curve}{extra}")
+    plots = plot_amdahl(amdahl_rows, out_dir)
+    if plots is None:
+      print("  (matplotlib no está instalado: no se generan las gráficas; instala con 'pip install matplotlib')")
+
   print(f"\nResultados guardados en:\n  - {raw_csv}\n  - {summary_csv}")
+  if amdahl_rows:
+    print(f"  - {amdahl_csv}")
+    for p in plots or []:
+      print(f"  - {p}")
   if interrupted:
     return 130
   if failed:
@@ -673,17 +829,16 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
 
 
 def parse_args() -> argparse.Namespace:
-  parser = argparse.ArgumentParser(description="Suite de Benchmarks Hipatia (Bloque 5)")
-  parser.add_argument("--suite", choices=("local", "mpi", "all"), default="all")
+  parser = argparse.ArgumentParser(description="Suite de Benchmarks Hipatia (Python, C++ secuencial y OpenMP)")
   parser.add_argument(
-    "--sizes", nargs="+", choices=("base", "medium", "large", "xlarge"),
-    default=None,
-    help="Tamaños a ejecutar (por defecto todos, o base/medium si RAM <= 9 GB).",
+    "--sizes", nargs="+", choices=SIZE_ORDER,
+    default=list(DEFAULT_SIZES),
+    help="Tamaños a ejecutar (por defecto: base medium large xlarge).",
   )
   parser.add_argument(
     "--impls", nargs="+", choices=ALL_IMPLS,
     default=None,
-    help="Implementaciones a ejecutar (por defecto omite 4_GPU_Cpp).",
+    help="Implementaciones a ejecutar (por defecto las tres).",
   )
   parser.add_argument(
     "--sky-models", nargs="+", choices=("isotropic", "anisotropic"),
@@ -691,9 +846,8 @@ def parse_args() -> argparse.Namespace:
   )
   parser.add_argument("--skip-slow-python", action="store_true", help="Omite Python en xlarge (~40 min/rep).")
   parser.add_argument("--python-reps", type=int, default=None, help="Repeticiones solo para Python (por defecto = --reps).")
-  parser.add_argument("--omp-threads", nargs="+", type=int, default=None,
-                      help="Por defecto un único valor: nº de CPUs detectado. Pasa varios para un barrido.")
-  parser.add_argument("--mpi-ranks", nargs="+", type=int, default=[1, 2, 4])
+  parser.add_argument("--omp-threads", nargs="+", type=int, default=list(DEFAULT_OMP_THREADS),
+                      help="Hilos OpenMP del barrido de Amdahl (por defecto: 1 2 4 8 12).")
   parser.add_argument("--warmup", type=int, default=1)
   parser.add_argument("--reps", type=int, default=DEFAULT_REPS, help="Repeticiones medidas por configuración.")
   parser.add_argument("--overwrite", action="store_true", help=f"Sobrescribe {RAW_CSV_NAME} en vez de añadir.")
@@ -704,7 +858,6 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--impl", type=str, default=IMPL_OMP, help=argparse.SUPPRESS)
   parser.add_argument("--sky-model", type=str, default="isotropic", help=argparse.SUPPRESS)
   parser.add_argument("--problem-size", type=str, default="base", help=argparse.SUPPRESS)
-  parser.add_argument("--worker-mpi-ranks", type=int, default=1, help=argparse.SUPPRESS)
   parser.add_argument("--worker-omp-threads", type=int, default=1, help=argparse.SUPPRESS)
   return parser.parse_args()
 

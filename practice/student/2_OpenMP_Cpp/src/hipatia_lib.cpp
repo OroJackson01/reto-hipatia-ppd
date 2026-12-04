@@ -1,6 +1,15 @@
 #include "hipatia_types.h"
 #include "thermal_kernel.h"
 #include "rad_kernel.h"
+#include "view_kernel.h"
+
+HIPATIA_EXPORT int hipatia_view_ray_tracing_run(
+    const ViewRayTracingInputs* in,
+    int32_t* out_labels,
+    double* out_tau
+) {
+    return run_view_ray_tracing_c(in, out_labels, out_tau);
+}
 
 HIPATIA_EXPORT int hipatia_thermal_run(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out) {
     return run_thermal_model_c(in, out);

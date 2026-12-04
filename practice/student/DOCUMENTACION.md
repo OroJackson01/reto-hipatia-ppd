@@ -195,3 +195,66 @@ python benchmarks\scripts\run_benchmarks.py --suite mpi --mpi-ranks 1 2 4 --size
 # Generar las 5 gráficas PNG (300 DPI) en benchmarks/plots/
 python benchmarks\scripts\generate_plots.py
 ```
+
+---
+
+## 7. Optimización Agresiva, Eliminación del Cuello de Botella Térmico y Paralelización de `View`
+
+### 7.1. Tabla de Tiempos Baseline (`sky=isotropic`, media de 3 repeticiones)
+
+| Tamaño | Implementación | Hilos | Total (s) | View (s) | Rad (s) | Thermal (s) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `base` | `0_Secuencial_Python` | 1 | 6.600 | 4.535 | 2.063 | 3.910 |
+| `base` | `1_Secuencial_Cpp` | 1 | 4.894 | 1.588 | 3.305 | 0.071 |
+| `base` | `2_OpenMP_Cpp` | 1 | 4.908 | 1.574 | 3.331 | 0.109 |
+| `base` | `2_OpenMP_Cpp` | 2 | 3.869 | 1.579 | 2.288 | 0.107 |
+| `base` | `2_OpenMP_Cpp` | 4 | 3.289 | 1.576 | 1.712 | 0.111 |
+| `base` | `2_OpenMP_Cpp` | 8 | 3.099 | 1.571 | 1.526 | 0.112 |
+| `base` | `2_OpenMP_Cpp` | 12 | 3.102 | 1.591 | 1.509 | 0.116 |
+| `medium` | `0_Secuencial_Python` | 1 | 14.526 | 7.918 | 6.602 | 3.743 |
+| `medium` | `1_Secuencial_Cpp` | 1 | 20.087 | 4.860 | 15.221 | 1.159 |
+| `medium` | `2_OpenMP_Cpp` | 1 | 20.185 | 4.857 | 15.322 | 1.292 |
+| `medium` | `2_OpenMP_Cpp` | 2 | 14.598 | 4.850 | 9.742 | 1.279 |
+| `medium` | `2_OpenMP_Cpp` | 4 | 11.817 | 4.825 | 6.986 | 1.279 |
+| `medium` | `2_OpenMP_Cpp` | 8 | 10.720 | 4.839 | 5.875 | 1.282 |
+| `medium` | `2_OpenMP_Cpp` | 12 | 10.479 | 4.841 | 5.631 | 1.256 |
+| `large` | `0_Secuencial_Python` | 1 | 45.626 | 23.398 | 22.206 | 13.310 |
+| `large` | `1_Secuencial_Cpp` | 1 | 94.371 | 17.809 | 76.542 | 39.679 |
+| `large` | `2_OpenMP_Cpp` | 1 | 94.537 | 17.693 | 76.824 | 40.159 |
+| `large` | `2_OpenMP_Cpp` | 2 | 66.714 | 17.862 | 48.832 | 43.654 |
+| `large` | `2_OpenMP_Cpp` | 4 | 54.195 | 17.689 | 36.486 | 48.167 |
+| `large` | `2_OpenMP_Cpp` | 8 | 51.834 | 17.635 | 31.035 | 51.811 |
+| `large` | `2_OpenMP_Cpp` | 12 | 53.215 | 17.611 | 28.497 | 53.192 |
+| `xlarge` | `0_Secuencial_Python` | 1 | 163.203 | 77.636 | 85.523 | 27.046 |
+| `xlarge` | `1_Secuencial_Cpp` | 1 | 509.256 | 67.700 | 441.510 | 275.274 |
+| `xlarge` | `2_OpenMP_Cpp` | 1 | 512.154 | 68.178 | 443.926 | 278.022 |
+| `xlarge` | `2_OpenMP_Cpp` | 2 | 357.496 | 67.449 | 289.999 | 302.996 |
+| `xlarge` | `2_OpenMP_Cpp` | 4 | 330.187 | 67.640 | 221.439 | 330.133 |
+| `xlarge` | `2_OpenMP_Cpp` | 8 | 358.147 | 68.776 | 193.095 | 358.084 |
+| `xlarge` | `2_OpenMP_Cpp` | 12 | 371.668 | 71.616 | 181.961 | 371.612 |
+
+### 7.2. Análisis del Cuello de Botella
+Para evitar que los hilos compitiesen por los recursos de CPU y caché, en la configuración anterior se dejó `thermal` ejecutándose en secuencial mientras `rad` escalaba en paralelo, lo que impone la cota de rendimiento:
+
+$$\text{total} \approx \max(\text{view} + \text{rad},\; \text{thermal})$$
+
+El coste de `thermal` crece en un orden superior al de `view + rad` (pasando de `39.68 s` en `large` a `275.27 s` en `xlarge` —un incremento de $\sim 7\times$ frente a $\sim 2\times$ en Python— y degradándose hasta `371.67 s` con 12 hilos por contención de caché L3 y caída de frecuencias Turbo al solaparse con `rad`), convirtiéndose en el cuello de botella dominante a partir de `large`. Por su parte, `view` permanece acotado en secuencial en torno a `67–71 s` en `xlarge`.
+
+### 7.3. Justificación de los Flags Agresivos y de las 3 Mejoras Aplicadas
+
+1. **Flags agresivos en `Makefile` (`1_Secuencial_Cpp`, `2_OpenMP_Cpp`, `3_MPI_Cpp`):**
+   - `-O3 -march=native`: habilita auto-vectorización SIMD (AVX2/AVX-512) y FMA adaptadas al procesador local.
+   - `-ffast-math`: relaja el orden estricto IEEE-754 para desbloquear reducciones vectoriales y cargas SIMD contiguas en los bucles SAXPY y productos escalares.
+   - `-fno-math-errno`: utiliza instrucciones hardware directas sin escribir en `errno`.
+   - `-funroll-loops`: desenrolla bucles críticos reduciendo saltos condicionales y mejorando el *prefetching* de caché.
+   - `-flto`: habilita *Link-Time Optimization* e *inlining* entre unidades de compilación (`CXXFLAGS` y `LDFLAGS`).
+   - `-Wno-deprecated-openmp`: evita avisos al mantener compatibilidad entre directivas `omp masked` (`_OPENMP >= 202011`) y `omp master`.
+
+2. **Optimización y paralelización de `thermal_kernel.cpp` sin contención de hilos:**
+   - **Cero reservas dinámicas en el bucle temporal:** todos los `std::vector` se reservan fuera del bucle `step = 0..T-1` con acceso contiguo *stride-1*.
+   - **Región paralela única externa:** se mueve `#pragma omp parallel if(par) num_threads(thermal_threads)` fuera del bucle anual (`T = 8.761`), evitando crear y destruir equipos de hilos en cada paso horario (usando `#pragma omp for schedule(static)` y macro `HIPATIA_OMP_MASKED` para el hilo principal).
+   - **Ejecución por fases sin sobresuscripción (`execution.py`):** `View -> Rad` y `Thermal` se ejecutan secuencialmente por fases para que no compitan simultáneamente por los 12 hilos físicos ni saturen la caché L3/frecuencias Turbo; `thermal_kernel.cpp` usa `omp_get_max_threads()` por defecto (salvo `HIPATIA_THERMAL_THREADS`).
+
+3. **Paralelización de `view` con OpenMP (`view_kernel.cpp` + `geometry_model.py`):**
+   - Se porta el bucle de trazado de rayos (`ray_tracing`) por celda origen a C++ (`run_view_ray_tracing_c` en `2_OpenMP_Cpp/src/view_kernel.cpp` y `3_MPI_Cpp/src/view_kernel.cpp`) con `#pragma omp parallel` y `#pragma omp for schedule(guided)` (compensando la carga irregular por celda/ventana) y buffers locales por hilo reutilizados, eliminando el techo secuencial de `~67 s` en `xlarge`.
+

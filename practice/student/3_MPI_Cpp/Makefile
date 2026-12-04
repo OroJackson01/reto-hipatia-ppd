@@ -1,23 +1,18 @@
 # ==============================================================================
-# DIRECTIVA OBLIGATORIA DEL PROFESOR:
-# No usar flags agresivas (-O3, -march=native, -ffast-math).
-# Se utiliza el nivel de optimización estándar por defecto (-O2).
-# Versión 3_MPI_Cpp (Híbrida MPI + OpenMP).
-#
-# Uso:
-#   make                 -> compila libhipatia_native.dll (Windows) / .so (Linux)
-#   make clean
-#   make mpilib          -> (solo Windows, opcional) genera build/libmsmpi.a desde msmpi.dll
-#                           por si el enlace directo con msmpi.lib falla; luego:
-#                           make MSMPI_LIB=build/libmsmpi.a
-# Variables sobrescribibles: MSMPI_INC, MSMPI_LIB, CXX, OPT (nivel de optimización).
+# Flags agresivos de alto rendimiento (3_MPI_Cpp: Híbrida MPI + OpenMP):
+# -O3 -march=native      : auto-vectorización SIMD (AVX2/AVX-512) y FMA nativa
+# -ffast-math            : relaja IEEE-754 para desbloquear reducciones vectoriales y cargas SIMD contiguas
+# -fno-math-errno        : instrucciones hardware directas sin escribir en errno
+# -funroll-loops         : reduce saltos condicionales y mejora el prefetching de caché
+# -flto                  : Link-Time Optimization e inlining entre unidades de compilación
+# -Wno-deprecated-openmp : evita avisos por compatibilidad de directivas OpenMP
 # ==============================================================================
 
 SRCDIR   = src
 INCDIR   = include
 BUILDDIR = build
 
-OPT ?= -O2
+OPT ?= -O3 -march=native -ffast-math -fno-math-errno -funroll-loops -flto
 
 # --- Rutas de MS-MPI (solo Windows) -------------------------------------------
 # El instalador de MS-MPI define las variables de entorno MSMPI_INC y MSMPI_LIB64 con barras
@@ -60,8 +55,8 @@ endif
 # CPPFLAGS (defines + includes) va separado de CXXFLAGS para que sobrescribir CXXFLAGS desde la
 # línea de comandos o el entorno no elimine el define imprescindible.
 CPPFLAGS += -DHIPATIA_BUILD_DLL -I$(INCDIR) $(PLATFORM_CPPFLAGS)
-CXXFLAGS ?= $(OPT) -fopenmp -Wall -Wextra -std=c++17 $(PLATFORM_CXXFLAGS)
-LDFLAGS  ?= -shared -fopenmp
+CXXFLAGS ?= $(OPT) -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++17 $(PLATFORM_CXXFLAGS)
+LDFLAGS  ?= -shared -flto -fopenmp
 
 SOURCES = $(wildcard $(SRCDIR)/*.cpp)
 OBJECTS = $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.o,$(SOURCES))

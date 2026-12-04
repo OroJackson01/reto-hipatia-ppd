@@ -1,8 +1,7 @@
-"""Student-owned orchestration of the three models (concurrencia entre ramas)."""
+"""Student-owned orchestration of the three models (ejecución por fases sin contención)."""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import os
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -23,16 +22,9 @@ def run_geometry_radiation_branch(data):
 
 
 def execute_models(inputs: PracticeInputs) -> ExecutionResults:
-  """Ejecución concurrente de Rama 1 (View -> Rad) y Rama 2 (Thermal)."""
-  os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-  os.environ.setdefault("MKL_NUM_THREADS", "1")
-  os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
-
-  with ThreadPoolExecutor(max_workers=2) as executor:
-    future_geo_rad = executor.submit(run_geometry_radiation_branch, inputs.geometry_radiation)
-    future_thermal = executor.submit(run_thermal_model, inputs.thermal)
-    geometry, radiation = future_geo_rad.result()
-    thermal = future_thermal.result()
+  """Ejecución por fases (View -> Rad -> Thermal) para evitar sobresuscripción de hilos y caché L3."""
+  geometry, radiation = run_geometry_radiation_branch(inputs.geometry_radiation)
+  thermal = run_thermal_model(inputs.thermal)
 
   return ExecutionResults(
     geometry=geometry,

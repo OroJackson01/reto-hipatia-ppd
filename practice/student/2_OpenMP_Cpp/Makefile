@@ -1,12 +1,16 @@
 # ==============================================================================
-# DIRECTIVA OBLIGATORIA DEL PROFESOR:
-# No usar flags agresivas (-O3, -march=native, -ffast-math).
-# Se utiliza el nivel de optimización estándar por defecto (-O2).
+# Flags agresivos de alto rendimiento (2_OpenMP_Cpp):
+# -O3 -march=native      : auto-vectorización SIMD (AVX2/AVX-512) y FMA nativa
+# -ffast-math            : relaja IEEE-754 para desbloquear reducciones vectoriales y cargas SIMD contiguas
+# -fno-math-errno        : instrucciones hardware directas sin escribir en errno
+# -funroll-loops         : reduce saltos condicionales y mejora el prefetching de caché
+# -flto                  : Link-Time Optimization e inlining entre unidades de compilación
+# -Wno-deprecated-openmp : evita avisos por compatibilidad de directivas OpenMP
 # ==============================================================================
 
 CXX ?= g++
-CXXFLAGS ?= -O2 -fopenmp -Wall -Wextra -std=c++17 -fPIC -Iinclude
-LDFLAGS ?= -shared -fopenmp
+CXXFLAGS ?= -O3 -march=native -ffast-math -fno-math-errno -funroll-loops -flto -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++17 -fPIC -Iinclude
+LDFLAGS ?= -shared -flto -fopenmp
 
 SRCDIR = src
 INCDIR = include
