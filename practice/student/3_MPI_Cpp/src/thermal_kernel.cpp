@@ -112,14 +112,15 @@ static int read_omp_min_n() {
 
 /**
  * Lee HIPATIA_THERMAL_THREADS.
- * - No definida o "auto" / "max" -> omp_get_max_threads() (ejecución por fases sin contención).
+ * - No definida o "auto" / "max" -> std::min(6, omp_get_max_threads()) para evitar
+ *   saturación de ancho de banda de memoria y contención de barreras por encima de 4-6 hilos.
  * - Entero k >= 1 -> k; si <= 0 -> 1.
  */
 static int read_thermal_threads() {
     const char* s = std::getenv("HIPATIA_THERMAL_THREADS");
     if (!s || !*s) {
         const int m = omp_get_max_threads();
-        return (m > 0) ? m : 1;
+        return std::min(6, (m > 0) ? m : 1);
     }
     std::string val;
     for (const char* p = s; *p; ++p) {
@@ -129,7 +130,7 @@ static int read_thermal_threads() {
     }
     if (val.empty() || val == "auto" || val == "max") {
         const int m = omp_get_max_threads();
-        return (m > 0) ? m : 1;
+        return std::min(6, (m > 0) ? m : 1);
     }
     char* end = nullptr;
     errno = 0;

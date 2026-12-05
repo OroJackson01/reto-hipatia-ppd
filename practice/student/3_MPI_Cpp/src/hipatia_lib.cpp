@@ -12,6 +12,18 @@ HIPATIA_EXPORT int hipatia_view_ray_tracing_run(
     return run_view_ray_tracing_c(in, out_labels, out_tau);
 }
 
+HIPATIA_EXPORT int hipatia_view_factors_run(
+    int32_t n_cells,
+    int32_t n_patches,
+    const double* a_all,
+    const double* patch_area_fraction,
+    const double* cell_normals,
+    const int32_t* vf_targets,
+    float* out_view_factors
+) {
+    return run_view_factors_c(n_cells, n_patches, a_all, patch_area_fraction, cell_normals, vf_targets, out_view_factors);
+}
+
 HIPATIA_EXPORT int hipatia_thermal_run(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out) {
     int rank = 0, world_size = 1;
     hipatia_mpi::ensure_initialized(rank, world_size);

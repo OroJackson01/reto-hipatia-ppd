@@ -1,7 +1,7 @@
 # ==============================================================================
 # Flags agresivos de alto rendimiento (3_MPI_Cpp: Híbrida MPI + OpenMP):
 # -O3 -march=native      : auto-vectorización SIMD (AVX2/AVX-512) y FMA nativa
-# -ffast-math            : relaja IEEE-754 para desbloquear reducciones vectoriales y cargas SIMD contiguas
+# -fno-trapping-math -fno-signed-zeros : habilita vectorización SIMD manteniendo precisión IEEE-754
 # -fno-math-errno        : instrucciones hardware directas sin escribir en errno
 # -funroll-loops         : reduce saltos condicionales y mejora el prefetching de caché
 # -flto                  : Link-Time Optimization e inlining entre unidades de compilación
@@ -12,7 +12,7 @@ SRCDIR   = src
 INCDIR   = include
 BUILDDIR = build
 
-OPT ?= -O3 -march=native -ffast-math -fno-math-errno -funroll-loops -flto
+OPT ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -flto
 
 # --- Rutas de MS-MPI (solo Windows) -------------------------------------------
 # El instalador de MS-MPI define las variables de entorno MSMPI_INC y MSMPI_LIB64 con barras

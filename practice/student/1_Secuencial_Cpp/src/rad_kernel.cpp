@@ -111,37 +111,32 @@ int run_reflected_irradiance_c(
     }
 
     // 3. Precomputar matriz de acoplamiento óptico M = VF * A_inv (N x N) en double
-    //    y convertirla a float para el bucle horario.
-    std::vector<float> M_f(Nz * Nz);
-    {
-        std::vector<double> M(Nz * Nz, 0.0);
-        for (int i = 0; i < N; ++i) {
-            for (int k = 0; k < N; ++k) {
-                double vf_ik = view_factors[(size_t)i * N + k];
-                if (std::fabs(vf_ik) > 1e-12) {
-                    const double* a_row = &A_inv[(size_t)k * N];
-                    double* m_row = &M[(size_t)i * N];
-                    for (int j = 0; j < N; ++j) {
-                        m_row[j] += vf_ik * a_row[j];
-                    }
+    std::vector<double>().swap(A);
+    std::vector<double> M(Nz * Nz, 0.0);
+    for (int i = 0; i < N; ++i) {
+        for (int k = 0; k < N; ++k) {
+            double vf_ik = (double)view_factors[(size_t)i * N + k];
+            if (std::fabs(vf_ik) > 1e-12) {
+                const double* a_row = &A_inv[(size_t)k * N];
+                double* m_row = &M[(size_t)i * N];
+                for (int j = 0; j < N; ++j) {
+                    m_row[j] += vf_ik * a_row[j];
                 }
             }
         }
-        for (size_t idx = 0; idx < Nz * Nz; ++idx) {
-            M_f[idx] = (float)M[idx];
-        }
     }
+    std::vector<double>().swap(A_inv);
 
     // 4. Detectar timesteps con radiación (RHS(k,t) = (beam+diffuse)*rho(k) > 0 para algún k;
     //    sin umbral: solo se descartan las horas estrictamente nulas) y compactar RHS solo para
-    //    esos T_day pasos: rhs_day[k * T_day + td]
+    //    esos T_day pasos: rhs_day[k * T_day + td] en double
     std::vector<uint8_t> has_rad(Tz, 0);
     for (int k = 0; k < N; ++k) {
         const float* b_row = &beam_irradiance[(size_t)k * T];
         const float* d_row = &diffuse_irradiance[(size_t)k * T];
         const double rho_k = (double)reflectivities[k];
         for (int t = 0; t < T; ++t) {
-            double r = (double)(b_row[t] + d_row[t]) * rho_k;
+            double r = ((double)b_row[t] + (double)d_row[t]) * rho_k;
             if (r > 0.0) has_rad[t] = 1;
         }
     }
@@ -160,47 +155,47 @@ int run_reflected_irradiance_c(
         return 0;
     }
 
-    std::vector<float> rhs_day(Nz * T_day);
+    std::vector<double> rhs_day(Nz * T_day);
     for (int k = 0; k < N; ++k) {
         const float* b_row = &beam_irradiance[(size_t)k * T];
         const float* d_row = &diffuse_irradiance[(size_t)k * T];
-        const double rho_k = (double)reflectivities[k];
-        float* rd_row = &rhs_day[(size_t)k * T_day];
+        const float rho_k = reflectivities[k];
+        double* rd_row = &rhs_day[(size_t)k * T_day];
         for (size_t td = 0; td < T_day; ++td) {
             const int t = day_idx[td];
-            rd_row[td] = (float)((double)(b_row[t] + d_row[t]) * rho_k);
+            rd_row[td] = (double)((b_row[t] + d_row[t]) * rho_k);
         }
     }
 
     // 5. reflected(i, td) = sum_k M(i, k) * rhs(k, td)
-    //    SAXPY: i fuera, k desenrollado x4, td (contiguo) dentro. M_f y rhs_day siguen en float
-    //    (ancho de banda), pero el acumulador por fila es double; un único cast a float al final.
+    //    SAXPY en double (64 bits): i fuera, k desenrollado x4, td (contiguo) dentro;
+    //    un único cast a float al volcar al buffer de salida.
     std::vector<double> acc(T_day);
     for (int i = 0; i < N; ++i) {
         double* __restrict out_i = acc.data();
         std::fill(acc.begin(), acc.end(), 0.0);
-        const float* m_row = &M_f[(size_t)i * N];
+        const double* m_row = &M[(size_t)i * N];
 
         int k = 0;
         for (; k + 4 <= N; k += 4) {
-            const double m0 = (double)m_row[k + 0];
-            const double m1 = (double)m_row[k + 1];
-            const double m2 = (double)m_row[k + 2];
-            const double m3 = (double)m_row[k + 3];
-            const float* __restrict r0 = &rhs_day[(size_t)(k + 0) * T_day];
-            const float* __restrict r1 = &rhs_day[(size_t)(k + 1) * T_day];
-            const float* __restrict r2 = &rhs_day[(size_t)(k + 2) * T_day];
-            const float* __restrict r3 = &rhs_day[(size_t)(k + 3) * T_day];
+            const double m0 = m_row[k + 0];
+            const double m1 = m_row[k + 1];
+            const double m2 = m_row[k + 2];
+            const double m3 = m_row[k + 3];
+            const double* __restrict r0 = &rhs_day[(size_t)(k + 0) * T_day];
+            const double* __restrict r1 = &rhs_day[(size_t)(k + 1) * T_day];
+            const double* __restrict r2 = &rhs_day[(size_t)(k + 2) * T_day];
+            const double* __restrict r3 = &rhs_day[(size_t)(k + 3) * T_day];
             for (size_t td = 0; td < T_day; ++td) {
-                out_i[td] += m0 * (double)r0[td] + m1 * (double)r1[td]
-                           + m2 * (double)r2[td] + m3 * (double)r3[td];
+                out_i[td] += m0 * r0[td] + m1 * r1[td]
+                           + m2 * r2[td] + m3 * r3[td];
             }
         }
         for (; k < N; ++k) {
-            const double m0 = (double)m_row[k];
-            const float* __restrict r0 = &rhs_day[(size_t)k * T_day];
+            const double m0 = m_row[k];
+            const double* __restrict r0 = &rhs_day[(size_t)k * T_day];
             for (size_t td = 0; td < T_day; ++td) {
-                out_i[td] += m0 * (double)r0[td];
+                out_i[td] += m0 * r0[td];
             }
         }
 
@@ -232,50 +227,50 @@ int run_diffuse_isotropic_c(
         return -1;
     }
 
-    std::vector<float> vf_sky_occ(N, 0.0f);
-    std::vector<float> vf_sky_unocc(N, 0.0f);
+    std::vector<double> vf_sky_occ(N, 0.0);
+    std::vector<double> vf_sky_unocc(N, 0.0);
 
     // Calcular factores de visión hacia el cielo por celda
     for (int i = 0; i < N; ++i) {
-        float nx = cell_normals[i * 3 + 0];
-        float ny = cell_normals[i * 3 + 1];
-        float nz = cell_normals[i * 3 + 2];
+        double nx = (double)cell_normals[i * 3 + 0];
+        double ny = (double)cell_normals[i * 3 + 1];
+        double nz = (double)cell_normals[i * 3 + 2];
 
         double sum_occ = 0.0;
         double sum_unocc = 0.0;
 
         for (int p = 0; p < P; ++p) {
-            float px = patch_dirs[p * 3 + 0];
-            float py = patch_dirs[p * 3 + 1];
-            float pz = patch_dirs[p * 3 + 2];
+            double px = (double)patch_dirs[p * 3 + 0];
+            double py = (double)patch_dirs[p * 3 + 1];
+            double pz = (double)patch_dirs[p * 3 + 2];
 
-            float dot = nx * px + ny * py + nz * pz;
-            float cos_theta = (dot > 0.0f) ? dot : 0.0f;
+            double dot = nx * px + ny * py + nz * pz;
+            double cos_theta = (dot > 0.0) ? dot : 0.0;
 
-            float w = omega_vec[p];
-            float tau = tau_matrix[i * P + p];
+            double w = (double)omega_vec[p];
+            double tau = (double)tau_matrix[i * P + p];
 
-            sum_occ += (double)(cos_theta * tau * w);
+            sum_occ += cos_theta * tau * w;
             if (sky_mask[p]) {
-                sum_unocc += (double)(cos_theta * w);
+                sum_unocc += cos_theta * w;
             }
         }
 
-        vf_sky_occ[i] = (float)sum_occ;
-        vf_sky_unocc[i] = (float)sum_unocc;
+        vf_sky_occ[i] = sum_occ;
+        vf_sky_unocc[i] = sum_unocc;
     }
 
     // Difusión horaria = vf * diffuse_horiz_used
     for (int i = 0; i < N; ++i) {
-        float vocc = vf_sky_occ[i];
-        float vunocc = vf_sky_unocc[i];
+        double vocc = vf_sky_occ[i];
+        double vunocc = vf_sky_unocc[i];
         float* diff_row = &diffuse_irradiance[i * T];
         float* unocc_row = &unoccluded_diffuse[i * T];
 
         for (int t = 0; t < T; ++t) {
-            float d_horiz = diffuse_horiz_used[t];
-            diff_row[t] = vocc * d_horiz;
-            unocc_row[t] = vunocc * d_horiz;
+            double d_horiz = (double)diffuse_horiz_used[t];
+            diff_row[t] = (float)(vocc * d_horiz);
+            unocc_row[t] = (float)(vunocc * d_horiz);
         }
     }
 

@@ -175,11 +175,13 @@ int run_reflected_irradiance_c(
 
     // 1. Construir matriz A = I - diag(rho) * VF en double (cada rango la necesita completa)
     std::vector<double> A(Nz * Nz);
+#pragma omp parallel for schedule(static) if(N >= 256)
     for (int i = 0; i < N; ++i) {
-        double rho_i = reflectivities[i];
+        const double rho_i = reflectivities[i];
+        const float* __restrict vf_row = &view_factors[(size_t)i * N];
+        double* __restrict a_row = &A[(size_t)i * N];
         for (int j = 0; j < N; ++j) {
-            double vf_val = view_factors[(size_t)i * N + j];
-            A[(size_t)i * N + j] = ((i == j) ? 1.0 : 0.0) - rho_i * vf_val;
+            a_row[j] = ((i == j) ? 1.0 : 0.0) - rho_i * (double)vf_row[j];
         }
     }
 
@@ -190,36 +192,31 @@ int run_reflected_irradiance_c(
     }
     std::vector<double>().swap(A); // A ya no se usa: libera N^2 doubles antes de reservar M
 
-    // 3. Precomputar SOLO las filas locales de M = VF * A_inv (local_N x N) en double
-    //    y convertirlas a float para el bucle horario. M no se comunica.
-    std::vector<float> M_f(local_Nz * Nz);
-    {
-        std::vector<double> M(local_Nz * Nz, 0.0);
+    // 3. Precomputar SOLO las filas locales de M = VF * A_inv (local_N x N) en double.
+    //    M no se comunica.
+    std::vector<double> M(local_Nz * Nz, 0.0);
 
-        // Cada hilo escribe filas il distintas de M -> sin carreras; orden de suma por fila intacto.
-        // schedule(dynamic, 16): el coste por fila depende de cuántos |vf_ik| > 1e-12 hay (VF dispersa).
+    // Cada hilo escribe filas il distintas de M -> sin carreras; orden de suma por fila intacto.
+    // schedule(dynamic, 16): el coste por fila depende de cuántos |vf_ik| > 1e-12 hay (VF dispersa).
 #pragma omp parallel for schedule(dynamic, 16) if(N >= 256)
-        for (int il = 0; il < local_N; ++il) {
-            const int i = i_start + il;
-            double* m_row = &M[(size_t)il * N];
-            for (int k = 0; k < N; ++k) {
-                double vf_ik = view_factors[(size_t)i * N + k];
-                if (std::fabs(vf_ik) > 1e-12) {
-                    const double* a_row = &A_inv[(size_t)k * N];
-                    for (int j = 0; j < N; ++j) {
-                        m_row[j] += vf_ik * a_row[j];
-                    }
+    for (int il = 0; il < local_N; ++il) {
+        const int i = i_start + il;
+        double* m_row = &M[(size_t)il * N];
+        for (int k = 0; k < N; ++k) {
+            double vf_ik = (double)view_factors[(size_t)i * N + k];
+            if (std::fabs(vf_ik) > 1e-12) {
+                const double* a_row = &A_inv[(size_t)k * N];
+                for (int j = 0; j < N; ++j) {
+                    m_row[j] += vf_ik * a_row[j];
                 }
             }
         }
-        for (size_t idx = 0; idx < local_Nz * Nz; ++idx) {
-            M_f[idx] = (float)M[idx];
-        }
     }
+    std::vector<double>().swap(A_inv);
 
     // 4. Detectar timesteps con radiación (RHS(k,t) = (beam+diffuse)*rho(k) > 0 para algún k;
     //    sin umbral: solo se descartan las horas estrictamente nulas) y compactar RHS solo para
-    //    esos T_day pasos: rhs_day[k * T_day + td]. Todos los rangos lo hacen sobre las N filas
+    //    esos T_day pasos: rhs_day[k * T_day + td] en double. Todos los rangos lo hacen sobre las N filas
     //    (el producto M_local * rhs necesita rhs completo) -> T_day idéntico en todos los rangos.
     std::vector<uint8_t> has_rad(Tz, 0);
     for (int k = 0; k < N; ++k) {
@@ -227,7 +224,7 @@ int run_reflected_irradiance_c(
         const float* d_row = &diffuse_irradiance[(size_t)k * T];
         const double rho_k = (double)reflectivities[k];
         for (int t = 0; t < T; ++t) {
-            double r = (double)(b_row[t] + d_row[t]) * rho_k;
+            double r = ((double)b_row[t] + (double)d_row[t]) * rho_k;
             if (r > 0.0) has_rad[t] = 1;
         }
     }
@@ -250,26 +247,22 @@ int run_reflected_irradiance_c(
     std::fill(reflected_irradiance + (size_t)i_start * Tz,
               reflected_irradiance + ((size_t)i_start + local_Nz) * Tz, 0.0f);
 
-    std::vector<float> rhs_day(Nz * T_day);
+    std::vector<double> rhs_day(Nz * T_day);
+#pragma omp parallel for schedule(static) if(N >= 256)
     for (int k = 0; k < N; ++k) {
-        const float* b_row = &beam_irradiance[(size_t)k * T];
-        const float* d_row = &diffuse_irradiance[(size_t)k * T];
-        const double rho_k = (double)reflectivities[k];
-        float* rd_row = &rhs_day[(size_t)k * T_day];
+        const float* __restrict b_row = &beam_irradiance[(size_t)k * T];
+        const float* __restrict d_row = &diffuse_irradiance[(size_t)k * T];
+        const float rho_k = reflectivities[k];
+        double* __restrict rd_row = &rhs_day[(size_t)k * T_day];
         for (size_t td = 0; td < T_day; ++td) {
             const int t = day_idx[td];
-            rd_row[td] = (float)((double)(b_row[t] + d_row[t]) * rho_k);
+            rd_row[td] = (double)((b_row[t] + d_row[t]) * rho_k);
         }
     }
 
     // 5. reflected(i, td) = sum_k M(i, k) * rhs(k, td), solo para las filas locales.
-    //    SAXPY: i fuera, k desenrollado x4, td (contiguo) dentro. M_f y rhs_day siguen en float
-    //    (ancho de banda), pero el acumulador por fila es double; un único cast a float al final.
-    //
-    //    OpenMP: el bucle exterior `il` se reparte entre hilos. El acumulador double `out_i` es
-    //    privado de cada hilo (declarado dentro de la región paralela) y se reutiliza entre las
-    //    iteraciones de ese hilo con std::fill (sin reasignaciones dinámicas). Cada fila se
-    //    acumula con el mismo orden que en secuencial -> resultado idéntico.
+    //    SAXPY en double (64 bits): il fuera, k desenrollado x4, td (contiguo) dentro;
+    //    un único cast a float al volcar al buffer de salida.
 #pragma omp parallel
     {
         std::vector<double> out_i(T_day, 0.0);
@@ -278,28 +271,28 @@ int run_reflected_irradiance_c(
         for (int il = 0; il < local_N; ++il) {
             double* __restrict o = out_i.data();
             std::fill(out_i.begin(), out_i.end(), 0.0);
-            const float* m_row = &M_f[(size_t)il * N];
+            const double* m_row = &M[(size_t)il * N];
 
             int k = 0;
             for (; k + 4 <= N; k += 4) {
-                const double m0 = (double)m_row[k + 0];
-                const double m1 = (double)m_row[k + 1];
-                const double m2 = (double)m_row[k + 2];
-                const double m3 = (double)m_row[k + 3];
-                const float* __restrict r0 = &rhs_day[(size_t)(k + 0) * T_day];
-                const float* __restrict r1 = &rhs_day[(size_t)(k + 1) * T_day];
-                const float* __restrict r2 = &rhs_day[(size_t)(k + 2) * T_day];
-                const float* __restrict r3 = &rhs_day[(size_t)(k + 3) * T_day];
+                const double m0 = m_row[k + 0];
+                const double m1 = m_row[k + 1];
+                const double m2 = m_row[k + 2];
+                const double m3 = m_row[k + 3];
+                const double* __restrict r0 = &rhs_day[(size_t)(k + 0) * T_day];
+                const double* __restrict r1 = &rhs_day[(size_t)(k + 1) * T_day];
+                const double* __restrict r2 = &rhs_day[(size_t)(k + 2) * T_day];
+                const double* __restrict r3 = &rhs_day[(size_t)(k + 3) * T_day];
                 for (size_t td = 0; td < T_day; ++td) {
-                    o[td] += m0 * (double)r0[td] + m1 * (double)r1[td]
-                           + m2 * (double)r2[td] + m3 * (double)r3[td];
+                    o[td] += m0 * r0[td] + m1 * r1[td]
+                           + m2 * r2[td] + m3 * r3[td];
                 }
             }
             for (; k < N; ++k) {
-                const double m0 = (double)m_row[k];
-                const float* __restrict r0 = &rhs_day[(size_t)k * T_day];
+                const double m0 = m_row[k];
+                const double* __restrict r0 = &rhs_day[(size_t)k * T_day];
                 for (size_t td = 0; td < T_day; ++td) {
-                    o[td] += m0 * (double)r0[td];
+                    o[td] += m0 * r0[td];
                 }
             }
 
@@ -355,54 +348,54 @@ int run_diffuse_isotropic_c(
         return -3;
     }
 
-    std::vector<float> vf_sky_occ((size_t)local_N, 0.0f);
-    std::vector<float> vf_sky_unocc((size_t)local_N, 0.0f);
+    std::vector<double> vf_sky_occ((size_t)local_N, 0.0);
+    std::vector<double> vf_sky_unocc((size_t)local_N, 0.0);
 
     // Factores de visión hacia el cielo de las celdas locales (cada hilo escribe su propia celda)
 #pragma omp parallel for schedule(static)
     for (int il = 0; il < local_N; ++il) {
         const int i = i_start + il;
-        float nx = cell_normals[(size_t)i * 3 + 0];
-        float ny = cell_normals[(size_t)i * 3 + 1];
-        float nz = cell_normals[(size_t)i * 3 + 2];
+        double nx = (double)cell_normals[(size_t)i * 3 + 0];
+        double ny = (double)cell_normals[(size_t)i * 3 + 1];
+        double nz = (double)cell_normals[(size_t)i * 3 + 2];
 
         double sum_occ = 0.0;
         double sum_unocc = 0.0;
 
         for (int p = 0; p < P; ++p) {
-            float px = patch_dirs[(size_t)p * 3 + 0];
-            float py = patch_dirs[(size_t)p * 3 + 1];
-            float pz = patch_dirs[(size_t)p * 3 + 2];
+            double px = (double)patch_dirs[(size_t)p * 3 + 0];
+            double py = (double)patch_dirs[(size_t)p * 3 + 1];
+            double pz = (double)patch_dirs[(size_t)p * 3 + 2];
 
-            float dot = nx * px + ny * py + nz * pz;
-            float cos_theta = (dot > 0.0f) ? dot : 0.0f;
+            double dot = nx * px + ny * py + nz * pz;
+            double cos_theta = (dot > 0.0) ? dot : 0.0;
 
-            float w = omega_vec[p];
-            float tau = tau_matrix[(size_t)i * P + p];
+            double w = (double)omega_vec[p];
+            double tau = (double)tau_matrix[(size_t)i * P + p];
 
-            sum_occ += (double)(cos_theta * tau * w);
+            sum_occ += cos_theta * tau * w;
             if (sky_mask[p]) {
-                sum_unocc += (double)(cos_theta * w);
+                sum_unocc += cos_theta * w;
             }
         }
 
-        vf_sky_occ[(size_t)il] = (float)sum_occ;
-        vf_sky_unocc[(size_t)il] = (float)sum_unocc;
+        vf_sky_occ[(size_t)il] = sum_occ;
+        vf_sky_unocc[(size_t)il] = sum_unocc;
     }
 
     // Difusión horaria = vf * diffuse_horiz_used (filas locales independientes)
 #pragma omp parallel for schedule(static)
     for (int il = 0; il < local_N; ++il) {
         const size_t i = (size_t)i_start + (size_t)il;
-        float vocc = vf_sky_occ[(size_t)il];
-        float vunocc = vf_sky_unocc[(size_t)il];
+        double vocc = vf_sky_occ[(size_t)il];
+        double vunocc = vf_sky_unocc[(size_t)il];
         float* diff_row = &diffuse_irradiance[i * (size_t)T];
         float* unocc_row = &unoccluded_diffuse[i * (size_t)T];
 
         for (int t = 0; t < T; ++t) {
-            float d_horiz = diffuse_horiz_used[t];
-            diff_row[t] = vocc * d_horiz;
-            unocc_row[t] = vunocc * d_horiz;
+            double d_horiz = (double)diffuse_horiz_used[t];
+            diff_row[t] = (float)(vocc * d_horiz);
+            unocc_row[t] = (float)(vunocc * d_horiz);
         }
     }
 

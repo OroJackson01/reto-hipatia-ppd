@@ -36,8 +36,8 @@ int run_view_ray_tracing_c(
         std::vector<RayHit> hits;
         hits.reserve(256);
 
-        // schedule(guided): la carga por celda origen varía según el número de candidatos y ventanas
-#pragma omp for schedule(guided)
+        // schedule(dynamic, 16): la carga por celda origen varía según el número de candidatos y ventanas
+#pragma omp for schedule(dynamic, 16)
         for (int32_t origin_idx = 0; origin_idx < n_cells; ++origin_idx) {
             int32_t* labels = out_labels + (size_t)origin_idx * n_patches;
             double* tau = out_tau + (size_t)origin_idx * n_patches;
@@ -191,6 +191,55 @@ int run_view_ray_tracing_c(
                 labels[prev_p] = best_obs;
             }
         }
+    }
+
+    return 0;
+}
+
+int run_view_factors_c(
+    int32_t n_cells,
+    int32_t n_patches,
+    const double* a_all,
+    const double* patch_area_fraction,
+    const double* cell_normals,
+    const int32_t* vf_targets,
+    float* out_view_factors
+) {
+    if (!a_all || !patch_area_fraction || !cell_normals || !vf_targets || !out_view_factors) {
+        return -1;
+    }
+    const int32_t cols = n_cells + 2;
+
+#pragma omp parallel for schedule(static)
+    for (int32_t i = 0; i < n_cells; ++i) {
+        const double nx = cell_normals[(size_t)i * 3 + 0];
+        const double ny = cell_normals[(size_t)i * 3 + 1];
+        const double nz = cell_normals[(size_t)i * 3 + 2];
+        const int32_t* __restrict tgt_row = vf_targets + (size_t)i * n_patches;
+        float* __restrict vf_row = out_view_factors + (size_t)i * cols;
+        double sum_sink = 0.0;
+        double sum_sky = 0.0;
+
+        for (int32_t p = 0; p < n_patches; ++p) {
+            const int32_t tgt = tgt_row[p];
+            if (tgt < 0) continue;
+            const double dot = a_all[(size_t)p * 3 + 0] * nx
+                             + a_all[(size_t)p * 3 + 1] * ny
+                             + a_all[(size_t)p * 3 + 2] * nz;
+            if (dot > 0.0) {
+                const double contrib = 4.0 * patch_area_fraction[p] * dot;
+                if (tgt == n_cells) {
+                    sum_sink += contrib;
+                } else if (tgt == n_cells + 1) {
+                    sum_sky += contrib;
+                } else {
+                    vf_row[tgt] += (float)contrib;
+                }
+            }
+        }
+
+        vf_row[n_cells] = (float)sum_sink;
+        vf_row[n_cells + 1] = (float)sum_sky;
     }
 
     return 0;

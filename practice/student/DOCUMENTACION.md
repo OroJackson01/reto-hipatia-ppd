@@ -258,3 +258,85 @@ El coste de `thermal` crece en un orden superior al de `view + rad` (pasando de 
 3. **Paralelización de `view` con OpenMP (`view_kernel.cpp` + `geometry_model.py`):**
    - Se porta el bucle de trazado de rayos (`ray_tracing`) por celda origen a C++ (`run_view_ray_tracing_c` en `2_OpenMP_Cpp/src/view_kernel.cpp` y `3_MPI_Cpp/src/view_kernel.cpp`) con `#pragma omp parallel` y `#pragma omp for schedule(guided)` (compensando la carga irregular por celda/ventana) y buffers locales por hilo reutilizados, eliminando el techo secuencial de `~67 s` en `xlarge`.
 
+---
+
+## 8. Resultados Experimentales — Versión "Reestructuración agresiva" y Siguiente Ronda de Optimizaciones
+
+### 8.1. Tabla Completa de Medias (3 repeticiones por configuración)
+
+| Impl | Sky | Size | Hilos | Total (s) | View (s) | Rad (s) | Thermal (s) | Speedup vs C++ 1h |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `0_Secuencial_Python` | `anisotropic` | `base` | 1 | 7.880 | 1.477 | 4.895 | 1.507 | — |
+| `0_Secuencial_Python` | `anisotropic` | `medium` | 1 | 22.622 | 4.528 | 16.033 | 2.056 | — |
+| `0_Secuencial_Python` | `anisotropic` | `large` | 1 | 76.472 | 16.014 | 56.243 | 4.197 | — |
+| `0_Secuencial_Python` | `anisotropic` | `xlarge` | 1 | 308.443 | 63.751 | 232.196 | 12.453 | — |
+| `0_Secuencial_Python` | `isotropic` | `base` | 1 | 4.979 | 1.495 | 1.970 | 1.513 | — |
+| `0_Secuencial_Python` | `isotropic` | `medium` | 1 | 12.939 | 4.519 | 6.317 | 2.097 | — |
+| `0_Secuencial_Python` | `isotropic` | `large` | 1 | 41.941 | 16.028 | 21.678 | 4.215 | — |
+| `0_Secuencial_Python` | `isotropic` | `xlarge` | 1 | 161.340 | 63.743 | 85.240 | 12.313 | — |
+| `1_Secuencial_Cpp` | `anisotropic` | `base` | 1 | 6.607 | 1.475 | 5.086 | 0.045 | 1.0000× |
+| `1_Secuencial_Cpp` | `anisotropic` | `medium` | 1 | 24.429 | 4.525 | 19.061 | 0.838 | 1.0000× |
+| `1_Secuencial_Cpp` | `anisotropic` | `large` | 1 | 121.385 | 15.885 | 82.513 | 22.969 | 1.0000× |
+| `1_Secuencial_Cpp` | `anisotropic` | `xlarge` | 1 | 663.468 | 63.612 | 422.501 | 177.311 | 1.0000× |
+| `1_Secuencial_Cpp` | `isotropic` | `base` | 1 | 3.703 | 1.482 | 2.176 | 0.044 | 1.0000× |
+| `1_Secuencial_Cpp` | `isotropic` | `medium` | 1 | 14.633 | 4.506 | 9.302 | 0.819 | 1.0000× |
+| `1_Secuencial_Cpp` | `isotropic` | `large` | 1 | 86.997 | 16.074 | 47.938 | 22.967 | 1.0000× |
+| `1_Secuencial_Cpp` | `isotropic` | `xlarge` | 1 | 515.885 | 62.993 | 275.115 | 177.730 | 1.0000× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 1 | 6.409 | 1.122 | 5.225 | 0.061 | 1.0295× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 2 | 4.948 | 1.100 | 3.785 | 0.061 | 1.3382× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 4 | 4.246 | 1.088 | 3.096 | 0.061 | 1.5633× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 8 | 3.945 | 1.088 | 2.794 | 0.063 | 1.6749× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 12 | 3.938 | 1.097 | 2.779 | 0.061 | 1.7044× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 1 | 23.577 | 3.071 | 19.652 | 0.849 | 1.0353× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 2 | 17.094 | 3.027 | 13.199 | 0.864 | 1.4281× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 4 | 13.809 | 2.978 | 9.968 | 0.858 | 1.7714× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 8 | 12.425 | 2.973 | 8.591 | 0.857 | 1.9657× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 12 | 11.804 | 2.967 | 7.985 | 0.848 | 2.0720× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 1 | 119.072 | 10.716 | 85.065 | 23.274 | 1.0193× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 2 | 79.705 | 10.425 | 55.553 | 13.706 | 1.5216× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 4 | 61.543 | 10.345 | 42.299 | 8.873 | 1.9715× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 8 | 55.500 | 10.250 | 35.736 | 9.489 | 2.1842× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 12 | 54.060 | 10.300 | 33.482 | 10.251 | 2.2374× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 1 | 657.160 | 46.982 | 432.712 | 177.421 | 1.0137× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 2 | 430.520 | 43.631 | 285.477 | 101.327 | 1.5381× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 4 | 349.181 | 43.163 | 226.144 | 79.782 | 1.9012× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 8 | 306.585 | 42.532 | 189.472 | 74.479 | 2.1651× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 12 | 298.571 | 42.521 | 183.533 | 72.410 | 2.2198× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 1 | 3.497 | 1.108 | 2.327 | 0.062 | 1.0585× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 2 | 2.892 | 1.095 | 1.733 | 0.063 | 1.2791× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 4 | 2.546 | 1.093 | 1.390 | 0.062 | 1.4564× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 8 | 2.403 | 1.086 | 1.254 | 0.062 | 1.5419× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 12 | 2.405 | 1.086 | 1.256 | 0.061 | 1.5362× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 1 | 13.845 | 3.079 | 9.909 | 0.852 | 1.0553× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 2 | 10.887 | 3.019 | 7.003 | 0.860 | 1.3443× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 4 | 9.115 | 2.972 | 5.284 | 0.854 | 1.6001× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 8 | 8.396 | 2.963 | 4.575 | 0.853 | 1.7403× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 12 | 8.178 | 2.955 | 4.360 | 0.859 | 1.7941× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 1 | 84.292 | 10.725 | 50.423 | 23.125 | 1.0321× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 2 | 59.484 | 10.450 | 35.226 | 13.784 | 1.4636× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 4 | 47.596 | 10.299 | 28.456 | 8.815 | 1.8309× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 8 | 44.046 | 10.170 | 24.385 | 9.462 | 1.9747× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 12 | 43.742 | 10.192 | 23.410 | 10.111 | 1.9885× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 1 | 509.008 | 45.286 | 284.886 | 178.789 | 1.0129× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 2 | 347.620 | 43.785 | 202.745 | 100.994 | 1.4835× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 4 | 295.927 | 43.036 | 173.401 | 79.378 | 1.7447× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 8 | 268.543 | 42.832 | 151.017 | 74.581 | 1.9211× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 12 | 262.848 | 42.662 | 147.399 | 72.669 | 1.9620× |
+
+### 8.2. Análisis de Resultados y Curvas de Amdahl
+Las gráficas generadas en `benchmarks/results/amdahl_omp_anisotropic.png` y `benchmarks/results/amdahl_omp_isotropic.png` muestran una mejora sustancial respecto a la iteración anterior:
+- `thermal` en `isotropic xlarge` con 12 hilos cae de `371.61 s` a `72.67 s` (**5.11× más rápido**), reduciendo el tiempo total de `371.67 s` a `262.85 s` (**-29.3 %**).
+- En cielo `anisotropic` (`large` y `xlarge`, con `54.06 s` y `298.57 s`), `2_OpenMP_Cpp` ya supera al baseline de Python (`76.47 s` y `308.44 s`).
+
+Sin embargo, el análisis de Amdahl revela una fracción serie efectiva $f_{\text{serie}} \approx 0.383\text{–}0.450$ en `large`/`xlarge` debida a tres cuellos de botella:
+1. **`view` prácticamente secuencial (`1.06×`):** pasa de `45.29 s` (1h) a `42.66 s` (12h) en `xlarge` porque `calculate_view_factors` seguía ejecutándose en Python sobre 11.328 celdas.
+2. **Saturación de bus y barreras en `thermal`:** en `large` alcanza su mínimo con 4 hilos (`8.82 s`) y empeora con 8–12 hilos (`9.46–10.11 s`) por saturación del ancho de banda RAM, latencia de barreras y SMT.
+3. **Estancamiento de `rad` (`~1.93×` en `xlarge` con 12 hilos):** limitado por localidad de caché en el cálculo previo y construcción de `A`/`rhs_day`, mientras NumPy en Python aprovecha BLAS multihilo en mallas grandes.
+
+### 8.3. Siguiente Ronda de Optimizaciones Aplicadas
+1. **Paralelización completa de `view` (`view_kernel.cpp` + `geometry_model.py`):** añadido `run_view_factors_c` en C++/OpenMP (`schedule(static)`) para eliminar el bucle Python de `calculate_view_factors` y ajustado `ray_tracing` a `schedule(dynamic, 16)`.
+2. **Localidad de caché en `rad_kernel.cpp`:** paralelizada la construcción *row-major* de `A` y `rhs_day` con `#pragma omp parallel for schedule(static) if(N >= 256)` y punteros `__restrict`.
+3. **Tope de hilos en `thermal_kernel.cpp`:** limitado el equipo por defecto a `std::min(6, omp_get_max_threads())` para evitar la degradación entre 4 y 12 hilos.
+4. **Sincronización de `1_Secuencial_Cpp` y `3_MPI_Cpp`:** flags agresivos homogéneos en los tres `Makefile`s y portado de todas las mejoras de `view_kernel.cpp`, `rad_kernel.cpp` y `thermal_kernel.cpp` a `3_MPI_Cpp`.
+
+

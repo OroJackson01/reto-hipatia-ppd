@@ -118,6 +118,59 @@ def _calculate_reflected_irradiance_native(district):
   return reflected_out
 
 
+def _update_energy_balance_float64(district, min_solar_elevation: float) -> None:
+  """Recompute annual energy balance sums in float64 to avoid float32 accumulation drift."""
+  cells = [cell for surface in district.urban_surfaces for cell in (surface.cells or [])]
+  weather = district.boundaries_weather_data
+  beam_horiz = np.asarray(weather['beam_horiz']).astype(np.float64)
+  diffuse_horiz = np.asarray(weather['diffuse_horiz']).astype(np.float64)
+  solar_elev = np.asarray(weather['solar_elev']).astype(np.float64)
+  aperture_area = float(district.terrain.perimeter_surface.perimeter_area)
+
+  e_sky = (beam_horiz + diffuse_horiz) * aperture_area
+  mask = (solar_elev >= min_solar_elevation) & (e_sky > 0.0)
+
+  vf_obj = district.urban_surfaces_view_factors
+  cell_indices = vf_obj.surface_index
+  vf_values = np.asarray(vf_obj.values)
+  rows = [cell_indices[str(cell.id)] for cell in cells]
+  f_sink = vf_values[rows, cell_indices['Sink']].astype(np.float64)
+  f_sky = vf_values[rows, cell_indices['Sky']].astype(np.float64)
+
+  areas = np.array([cell.perimeter_polygon.area for cell in cells], dtype=np.float64)
+  reflectivities = np.array([cell.short_wave_reflectivity for cell in cells], dtype=np.float64)
+  transmissivities = np.array([cell.short_wave_transmissivity for cell in cells], dtype=np.float64)
+
+  w_abs = areas * (1.0 - reflectivities - transmissivities)
+  w_sky = areas * reflectivities * f_sky
+  w_sink = areas * reflectivities * f_sink
+  w_trans = areas * transmissivities
+
+  glob_sum = np.array(
+    [np.sum(np.asarray(cell.global_irradiance['hour'])[mask].astype(np.float64)) for cell in cells],
+    dtype=np.float64,
+  )
+  refl_sum = np.array(
+    [np.sum(np.asarray(cell.reflected_irradiance['hour'])[mask].astype(np.float64)) for cell in cells],
+    dtype=np.float64,
+  )
+
+  hour_to_seconds = 3600.0
+  annual_input = float(np.sum(e_sky[mask], dtype=np.float64)) * hour_to_seconds
+  energy_absorbed = float(np.dot(w_abs, glob_sum)) * hour_to_seconds
+  energy_to_sky = float(np.dot(w_sky, glob_sum)) * hour_to_seconds
+  energy_to_sink = float(np.dot(w_sink, glob_sum)) * hour_to_seconds
+  uncomputed_energy = float(np.dot(w_trans, refl_sum)) * hour_to_seconds
+  annual_model = energy_absorbed + energy_to_sky + energy_to_sink + uncomputed_energy
+
+  district.energy_input = annual_input
+  district.energy_absorbed = energy_absorbed
+  district.energy_to_sky = energy_to_sky
+  district.energy_to_sink = energy_to_sink
+  district.uncomputed_energy = uncomputed_energy
+  district.energy_balance = annual_model - annual_input
+
+
 def run_radiation_model(district, config: RadiationConfiguration) -> RadiationOutput:
   """Compute short-wave radiation over the geometry-ready District."""
   if _lib is None:
@@ -158,6 +211,7 @@ def run_radiation_model(district, config: RadiationConfiguration) -> RadiationOu
   calculate_annual_cell_shading_metrics(district)
 
   calculate_energy_balance(district, config.min_solar_elevation, config.verbose)
+  _update_energy_balance_float64(district, config.min_solar_elevation)
 
   if config.save_outputs:
     save_global_irradiance_to_csv(

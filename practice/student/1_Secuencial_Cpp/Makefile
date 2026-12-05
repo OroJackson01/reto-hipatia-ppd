@@ -1,7 +1,7 @@
 # ==============================================================================
 # Flags agresivos de alto rendimiento (sin restricciones):
 # -O3 -march=native : auto-vectorización SIMD (AVX2/AVX-512) y FMA nativa
-# -ffast-math       : relaja IEEE-754 para desbloquear reducciones vectoriales SIMD
+# -fno-trapping-math -fno-signed-zeros : habilita vectorización SIMD manteniendo precisión IEEE-754
 # -fno-math-errno   : instrucciones hardware directas sin escribir errno
 # -funroll-loops    : reduce saltos condicionales y mejora el prefetching
 # -flto             : inlining y optimización entre unidades de compilación
@@ -9,7 +9,7 @@
 # ==============================================================================
 
 CXX ?= g++
-CXXFLAGS ?= -O3 -march=native -ffast-math -fno-math-errno -funroll-loops -flto -Wall -Wextra -std=c++17 -fPIC -Iinclude
+CXXFLAGS ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -flto -Wall -Wextra -std=c++17 -fPIC -Iinclude
 ifeq ($(OS),Windows_NT)
     LDFLAGS ?= -shared -flto -static-libgcc -static-libstdc++
 else

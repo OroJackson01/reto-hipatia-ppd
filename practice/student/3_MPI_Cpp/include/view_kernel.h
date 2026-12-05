@@ -50,4 +50,14 @@ int run_view_ray_tracing_c(
     double* out_tau
 );
 
+int run_view_factors_c(
+    int32_t n_cells,
+    int32_t n_patches,
+    const double* a_all,
+    const double* patch_area_fraction,
+    const double* cell_normals,
+    const int32_t* vf_targets,
+    float* out_view_factors
+);
+
 #endif // VIEW_KERNEL_H

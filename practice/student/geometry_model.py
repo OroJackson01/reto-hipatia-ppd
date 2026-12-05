@@ -12,6 +12,7 @@ if hasattr(os, "add_dll_directory"):
     if os.path.isdir(_dll_dir):
       os.add_dll_directory(_dll_dir)
 
+from central_data_model.urban_radiation.view_factors import ViewFactors
 from exports_and_plots import view_outputs
 from modules.hipatia_view.calculate_view_factors import calculate_view_factors
 from modules.hipatia_view.calculate_weights_sky_patches import calculate_weights_sky_patches
@@ -82,6 +83,17 @@ if _IMPL not in ("0_Secuencial_Python", "1_Secuencial_Cpp") and _DLL_PATH.exists
         ctypes.POINTER(ctypes.c_double),
       ]
       _lib.hipatia_view_ray_tracing_run.restype = ctypes.c_int
+      if hasattr(_lib, "hipatia_view_factors_run"):
+        _lib.hipatia_view_factors_run.argtypes = [
+          ctypes.c_int32,
+          ctypes.c_int32,
+          ctypes.POINTER(ctypes.c_double),
+          ctypes.POINTER(ctypes.c_double),
+          ctypes.POINTER(ctypes.c_double),
+          ctypes.POINTER(ctypes.c_int32),
+          ctypes.POINTER(ctypes.c_float),
+        ]
+        _lib.hipatia_view_factors_run.restype = ctypes.c_int
     else:
       _lib = None
   except Exception:
@@ -162,6 +174,11 @@ def _ray_tracing_native(district, cells, cell_surface, candidates, shared_wall_c
     np.vstack([c.viewed_surfaces != "self" for c in cells]), dtype=np.uint8
   )
   out_labels = np.full((n_cells, n_patches), -1, dtype=np.int32)
+  # Inicializar objetivos iniciales para view_factors (-1=self/none, n_cells=sink, n_cells+1=sky)
+  for idx, cell in enumerate(cells):
+    vs = cell.viewed_surfaces
+    out_labels[idx, vs == "sink"] = n_cells
+    out_labels[idx, vs == "sky"] = n_cells + 1
   out_tau = np.ascontiguousarray(
     np.vstack([c.transmissivity_patches for c in cells]), dtype=np.float64
   )
@@ -218,9 +235,36 @@ def _ray_tracing_native(district, cells, cell_surface, candidates, shared_wall_c
       cell.viewed_surfaces[:] = None
     else:
       row_lbl = out_labels[idx]
-      mask = row_lbl >= 0
+      mask = (row_lbl >= 0) & (row_lbl < n_cells)
       if np.any(mask):
         cell.viewed_surfaces[mask] = row_lbl[mask].astype(object)
+
+  return a_all, out_labels
+
+
+def _calculate_view_factors_native(district, cells, a_all, vf_targets):
+  n_cells = len(cells)
+  n_patches = len(a_all)
+  patch_area_fraction = np.ascontiguousarray(district.patches_data["patch_data"][:, 3], dtype=np.float64)
+  cell_normals = np.ascontiguousarray([c.perimeter_polygon.normal for c in cells], dtype=np.float64)
+  view_factors = np.zeros((n_cells, n_cells + 2), dtype=np.float32)
+
+  rc = _lib.hipatia_view_factors_run(
+    n_cells,
+    n_patches,
+    a_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    patch_area_fraction.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    cell_normals.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    vf_targets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    view_factors.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+  )
+  if rc != 0:
+    raise RuntimeError(f"hipatia_view_factors_run failed with code {rc}")
+
+  surface_index = {str(cell.id): idx for idx, cell in enumerate(cells)}
+  surface_index["Sink"] = n_cells
+  surface_index["Sky"] = n_cells + 1
+  district.urban_surfaces_view_factors = ViewFactors(surface_index, view_factors)
 
 
 def run_geometry_model(district, config: GeometryConfiguration) -> GeometryOutput:
@@ -243,10 +287,13 @@ def run_geometry_model(district, config: GeometryConfiguration) -> GeometryOutpu
   candidates, shared_wall_cells, contact_cell = obstacles_precalculation(
     district, cells, cell_surface, config.max_distance, config.dist_tol, config.vf_limit, config.verbose
   )
-  _ray_tracing_native(district, cells, cell_surface, candidates, shared_wall_cells, contact_cell)
+  a_all, vf_targets = _ray_tracing_native(district, cells, cell_surface, candidates, shared_wall_cells, contact_cell)
   del candidates
   calculate_weights_sky_patches(district, cells)
-  calculate_view_factors(district, cells)
+  if hasattr(_lib, "hipatia_view_factors_run"):
+    _calculate_view_factors_native(district, cells, a_all, vf_targets)
+  else:
+    calculate_view_factors(district, cells)
   if config.save_outputs:
     view_outputs.save_view_outputs(district, config.output_path)
   return GeometryOutput(district=district)
