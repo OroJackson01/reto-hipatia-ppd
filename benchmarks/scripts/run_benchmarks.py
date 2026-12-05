@@ -1,69 +1,78 @@
 #!/usr/bin/env python3
-"""Suite de benchmarks estadísticos para Reto Hipatia (Bloque 5).
+"""Motor común de benchmarks estadísticos para Reto Hipatia (Bloque 5).
 
-Ejecuta mediciones aisladas sobre `execute_models(inputs)` en subprocesos limpios,
-aplicando 1 warm-up descartado y N repeticiones (por defecto 3).
-
-Implementaciones medidas:
-  0_Secuencial_Python  -> Python tal cual (NumPy puede paralelizar por debajo en sus matmul)
-  1_Secuencial_Cpp     -> C++ secuencial (1 hilo)
-  2_OpenMP_Cpp         -> C++ + OpenMP, barrido de hilos 1, 2, 4, 8 y 12 (curva de Amdahl)
-
-Por defecto: cielos isotropic y anisotropic; tamaños base, medium, large y xlarge.
-Cada repetición guarda el total y el tiempo de los 3 modelos (view, rad, thermal).
-Salidas: raw_benchmarks.csv, summary_benchmarks.csv, amdahl_omp.csv (+ amdahl_omp_<cielo>.png
-si matplotlib está instalado).
-
-La parte MPI + OpenMP está en run_benchmarks_mpi.py.
+Características principales:
+- Agrupa trabajos por `(suite, impl, mpi_ranks, omp_threads)` para reutilizar el
+  proceso worker y evitar tiempos muertos de arranque/importación/DLL entre tamaños
+  y modelos de cielo.
+- Carga las entradas estáticas (`load_practice_inputs`) UNA sola vez por
+  `(sky_model, problem_size)` dentro del worker y entrega copias aisladas en RAM a
+  cada repetición, eliminando recargas redundantes desde disco.
+- Realiza un warm-up ligero por proceso worker sobre tamaño `base` (o por caso si se
+  indica `--warmup-per-case`), evitando warm-ups pesados repetidos en cada barrido.
+- Limpia explícitamente la caché entre configuraciones y entre repeticiones
+  (`practice/outputs/`, cachés temporales en disco y `gc.collect()` en memoria),
+  siempre fuera de la región cronometrada.
+- Persistencia incremental (Merge/Upsert) en `raw_benchmarks.csv` y
+  `summary_benchmarks.csv` por clave `(impl, sky_model, problem_size, omp_threads, mpi_ranks)`,
+  preservando los resultados de otras implementaciones al ejecutar scripts por separado.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import ctypes
 from datetime import datetime, timezone
-import json
+import gc
 import importlib
-import math
+import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import statistics
 import struct
 import subprocess
 import sys
 import time
+from typing import Sequence
 
 # =============================================================================
 # CONFIGURACIÓN: rutas y nombres dependientes de la máquina/repositorio.
-# Si algo cambia (otra instalación de MinGW, otra carpeta...), se edita SOLO aquí.
 # =============================================================================
-REPO_ROOT = Path(__file__).resolve().parents[2]
-STUDENT_DIR = REPO_ROOT / "practice" / "student"      # contiene 1_Secuencial_Cpp/, 2_OpenMP_Cpp/, ...
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parents[1]
+STUDENT_DIR = REPO_ROOT / "practice" / "student"
+PRACTICE_OUTPUTS_DIR = REPO_ROOT / "practice" / "outputs"
+EXTRA_CACHE_DIRS = (
+  REPO_ROOT / "practice" / ".cache",
+  REPO_ROOT / "practice" / "cache",
+  REPO_ROOT / "benchmarks" / ".cache",
+  REPO_ROOT / ".hipatia_cache",
+)
 RESULTS_DIR = REPO_ROOT / "benchmarks" / "results"
 RAW_CSV_NAME = "raw_benchmarks.csv"
 SUMMARY_CSV_NAME = "summary_benchmarks.csv"
+AMDAHL_CSV_NAME = "amdahl_omp.csv"
 
-# Librería nativa (nombre sin extensión) y carpetas a ignorar al buscarla
 NATIVE_LIB_NAME = "libhipatia_native"
 NATIVE_LIB_SUFFIXES = (".dll", ".so", ".dylib")
 SEARCH_SKIP_DIRS = {".git", "venv", ".venv", "node_modules", "__pycache__"}
 
-# Compiladores / runtimes en Windows (los *_BIN se registran como directorios de DLL)
-MINGW64_BIN = r"C:\mingw64\bin"          # 64 bits: el que debe usarse con Python de 64 bits
-MINGW32_BIN = r"C:\mingw32\bin"          # 32 bits
-MINGW_OLD_BIN = r"C:\MinGW\bin"          # mingw.org, 32 bits
+MINGW64_BIN = r"C:\mingw64\bin"
+MINGW32_BIN = r"C:\mingw32\bin"
+MINGW_OLD_BIN = r"C:\MinGW\bin"
 MSYS2_UCRT64_BIN = r"C:\msys64\ucrt64\bin"
 MSYS2_MINGW64_BIN = r"C:\msys64\mingw64\bin"
 MSMPI_BIN = r"C:\Program Files\Microsoft MPI\Bin"
 DLL_DIRS_PYTHON_64 = [MINGW64_BIN, MSYS2_UCRT64_BIN, MSYS2_MINGW64_BIN, MSMPI_BIN]
 DLL_DIRS_PYTHON_32 = [MINGW32_BIN, MINGW_OLD_BIN, MSMPI_BIN]
 
-# Ejecutables (nombre o ruta completa)
+MPIEXEC_DEFAULT = "mpiexec"
 GXX = "g++"
 
-# Módulos Python del proyecto que importa el worker
 MODULE_INPUT_LOADER = "practice.infrastructure.input_loader"
 MODULE_EXECUTION = "practice.student.execution"
 MODULE_RADIATION = "practice.student.radiation_model"
@@ -73,16 +82,28 @@ if str(REPO_ROOT) not in sys.path:
   sys.path.insert(0, str(REPO_ROOT))
 
 # =============================================================================
-
+# CONSTANTES DE IMPLEMENTACIONES Y ESQUEMAS CSV
+# =============================================================================
 IMPL_PY = "0_Secuencial_Python"
 IMPL_CPP = "1_Secuencial_Cpp"
 IMPL_OMP = "2_OpenMP_Cpp"
-ALL_IMPLS = (IMPL_PY, IMPL_CPP, IMPL_OMP)
+IMPL_MPI = "3_MPI_Cpp"
+IMPL_GPU = "4_GPU_Cpp"
+
+ALL_IMPLS = (IMPL_PY, IMPL_CPP, IMPL_OMP, IMPL_MPI, IMPL_GPU)
+DEFAULT_IMPLS_NO_GPU = (IMPL_PY, IMPL_CPP, IMPL_OMP, IMPL_MPI)
+LOCAL_IMPLS = (IMPL_PY, IMPL_CPP, IMPL_OMP)
+CPP_LOCAL_IMPLS = (IMPL_CPP, IMPL_OMP)
 PY_IMPLS = (IMPL_PY,)
+
+SKY_ORDER = ("isotropic", "anisotropic")
+SIZE_ORDER = ("base", "medium", "large", "xlarge")
+LOW_RAM_SIZES = ("base", "medium")
+LOW_RAM_THRESHOLD_GB = 9.0
+
 DEFAULT_REPS = 3
-DEFAULT_SIZES = ("base", "medium", "large", "xlarge")
 DEFAULT_OMP_THREADS = (1, 2, 4, 8, 12)
-AMDAHL_CSV_NAME = "amdahl_omp.csv"
+DEFAULT_MPI_RANKS = (1, 2, 4)
 
 RAW_FIELDS = [
   "timestamp",
@@ -121,16 +142,45 @@ SUMMARY_FIELDS = [
   "efficiency",
 ]
 
+AMDAHL_METRICS = {
+  "total": "t_total_s",
+  "view": "t_view_s",
+  "rad": "t_rad_s",
+  "thermal": "t_thermal_s",
+}
 
+AMDAHL_FIELDS = [
+  "sky_model",
+  "problem_size",
+  "metric",
+  "omp_threads",
+  "n_reps",
+  "t_median_s",
+  "speedup",
+  "efficiency",
+  "karp_flatt",
+  "serial_fraction_fit",
+  "speedup_amdahl_fit",
+]
+
+# Clave canónica de fusión/actualización: (impl, sky_model, problem_size, threads, mpi_ranks)
+ConfigKey = tuple[str, str, str, int, int]
+
+_KEEP_OUTPUT_FILES = {".gitkeep", ".gitignore"}
+
+
+# =============================================================================
+# DETECCIÓN DE HARDWARE Y ENTORNO NATIVO
+# =============================================================================
 def detect_cpu_count() -> int:
-  """Procesadores lógicos disponibles para este proceso (respeta la afinidad si Python >= 3.13)."""
+  """Procesadores lógicos disponibles para este proceso."""
   fn = getattr(os, "process_cpu_count", None)
   n = fn() if fn else None
   return n or os.cpu_count() or 1
 
 
 def detect_total_ram_gb() -> float | None:
-  """Detecta la RAM física total en GiB (Windows via GlobalMemoryStatusEx, Linux via /proc/meminfo)."""
+  """Detecta la RAM física total en GiB (Windows y Linux)."""
   if os.name == "nt":
     class MEMORYSTATUSEX(ctypes.Structure):
       _fields_ = [
@@ -164,8 +214,22 @@ def detect_total_ram_gb() -> float | None:
   return None
 
 
+def resolve_default_sizes(sizes: Sequence[str] | None) -> list[str]:
+  """Acota automáticamente a ['base', 'medium'] si RAM <= 9 GB y no se pasaron --sizes."""
+  if sizes is not None:
+    return list(sizes)
+  ram_gb = detect_total_ram_gb()
+  if ram_gb is not None and ram_gb <= LOW_RAM_THRESHOLD_GB:
+    print(
+      f"[aviso] RAM física detectada: {ram_gb:.1f} GB (<= {LOW_RAM_THRESHOLD_GB:.0f} GB). "
+      f"Se acotan los tamaños por defecto a {list(LOW_RAM_SIZES)} para evitar swapping.",
+      flush=True,
+    )
+    return list(LOW_RAM_SIZES)
+  return list(SIZE_ORDER)
+
+
 def _dll_search_dirs() -> list[str]:
-  """Directorios de DLL coherentes con la arquitectura del Python en uso (incluye g++ del PATH y MS-MPI)."""
   dirs = list(DLL_DIRS_PYTHON_64 if struct.calcsize("P") * 8 == 64 else DLL_DIRS_PYTHON_32)
   gxx = shutil.which(GXX)
   if gxx:
@@ -178,7 +242,6 @@ def _dll_search_dirs() -> list[str]:
 
 
 def register_dll_dirs(extra: list[str] | None = None) -> list[str]:
-  """Registra directorios de DLL (Windows, Python >= 3.8). Devuelve los registrados."""
   registered: list[str] = []
   if not hasattr(os, "add_dll_directory"):
     return registered
@@ -190,7 +253,6 @@ def register_dll_dirs(extra: list[str] | None = None) -> list[str]:
 
 
 def _pe_machine(path: Path) -> str:
-  """Arquitectura de una DLL de Windows leyendo su cabecera PE."""
   try:
     with path.open("rb") as f:
       f.seek(0x3C)
@@ -205,14 +267,16 @@ def _pe_machine(path: Path) -> str:
 
 
 def native_library_for(impl: str) -> Path | None:
-  """DLL/.so de una implementación: STUDENT_DIR/<impl>/<lib>; si no está, la primera del repo."""
+  """Localiza la librería compilada específica de `STUDENT_DIR/<impl>`."""
+  impl_dir = STUDENT_DIR / impl
   for suffix in NATIVE_LIB_SUFFIXES:
-    cand = STUDENT_DIR / impl / f"{NATIVE_LIB_NAME}{suffix}"
+    cand = impl_dir / f"{NATIVE_LIB_NAME}{suffix}"
     if cand.is_file():
       return cand
-  for p in REPO_ROOT.rglob(f"{NATIVE_LIB_NAME}.*"):
-    if p.suffix.lower() in NATIVE_LIB_SUFFIXES and not (SEARCH_SKIP_DIRS & set(p.parts)):
-      return p
+  if impl_dir.is_dir():
+    for p in impl_dir.rglob(f"{NATIVE_LIB_NAME}.*"):
+      if p.suffix.lower() in NATIVE_LIB_SUFFIXES and not (SEARCH_SKIP_DIRS & set(p.parts)):
+        return p
   return None
 
 
@@ -225,63 +289,135 @@ _LOAD_PROBE = (
 )
 
 
-def preflight_native(native_impls: list[str]) -> set[str]:
-  """Diagnostica la carga de la librería de cada implementación nativa.
-
-  Devuelve el conjunto de implementaciones cuya librería NO carga (se omiten sus trabajos).
-  Cada DLL se prueba en un subproceso: Windows reutiliza un módulo ya cargado con el mismo
-  nombre, así que probarlas en el mismo proceso daría falsos positivos.
-  """
+def preflight_native(native_impls: Sequence[str]) -> set[str]:
+  """Verifica en un subproceso rápido que cada librería nativa requerida cargue sin errores."""
   bad: set[str] = set()
-  py_bits = struct.calcsize("P") * 8
-  print(f"[preflight] Python: {sys.version.split()[0]} de {py_bits} bits ({sys.executable})")
+  if not native_impls:
+    return bad
 
-  gxx = shutil.which(GXX)
-  if gxx:
-    try:
-      target = subprocess.run(
-        [gxx, "-dumpmachine"], capture_output=True, text=True, timeout=15
-      ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-      target = "?"
-    print(f"[preflight] {GXX} en PATH: {gxx}  (target: {target})")
-    if py_bits == 64 and target and not target.startswith("x86_64"):
-      print(f"[preflight] AVISO: el {GXX} del PATH no es de 64 bits; pon {MINGW64_BIN} el primero en PATH y recompila.")
-  else:
-    print(f"[preflight] {GXX} no está en PATH (solo importa si vas a recompilar).")
+  py_bits = struct.calcsize("P") * 8
+  print(f"[preflight] Python: {sys.version.split()[0]} ({py_bits} bits) - {sys.executable}", flush=True)
 
   for impl in native_impls:
     dll = native_library_for(impl)
     if dll is None:
-      print(f"[preflight] {impl}: ERROR, no encuentro {NATIVE_LIB_NAME}.* en {STUDENT_DIR / impl} ni en el repo. Compila con make.")
+      print(
+        f"[preflight] {impl}: ERROR, no se encontró {NATIVE_LIB_NAME}.* en {STUDENT_DIR / impl}. Compila con make.",
+        flush=True,
+      )
       bad.add(impl)
       continue
 
     arch = _pe_machine(dll) if dll.suffix.lower() == ".dll" else "n/a"
-    print(f"[preflight] {impl}: {dll}  (arquitectura: {arch})")
     if dll.suffix.lower() == ".dll" and py_bits == 64 and "32" in arch:
-      print(f"[preflight] {impl}: ERROR, DLL de 32 bits con Python de 64 bits. Recompila con {MINGW64_BIN}.")
+      print(
+        f"[preflight] {impl}: ERROR, DLL de 32 bits ({dll}) con Python de 64 bits. Recompila con {MINGW64_BIN}.",
+        flush=True,
+      )
       bad.add(impl)
       continue
 
     dirs = _dll_search_dirs() + [str(dll.parent)]
     probe = subprocess.run(
-      [sys.executable, "-c", _LOAD_PROBE, str(dll), *dirs], capture_output=True, text=True
+      [sys.executable, "-c", _LOAD_PROBE, str(dll), *dirs],
+      capture_output=True,
+      text=True,
     )
     if probe.returncode == 0:
-      print(f"[preflight] {impl}: la librería carga correctamente.")
+      print(f"[preflight] {impl}: OK ({dll.name}, {arch})", flush=True)
     else:
       last = (probe.stderr.strip().splitlines() or ["(sin mensaje)"])[-1]
-      print(f"[preflight] {impl}: ERROR al cargar la librería: {last}")
-      print("[preflight]   WinError 193 = arquitectura distinta; WinError 126 = falta una DLL dependiente "
-            f"(libstdc++-6, libgcc_s_seh-1, libwinpthread-1) en {MINGW64_BIN}.")
+      print(f"[preflight] {impl}: ERROR al cargar {dll}: {last}", flush=True)
       bad.add(impl)
+
+  if bad:
+    gxx = shutil.which(GXX)
+    if gxx:
+      try:
+        target = subprocess.run([gxx, "-dumpmachine"], capture_output=True, text=True, timeout=10).stdout.strip()
+      except (OSError, subprocess.SubprocessError):
+        target = "?"
+      print(f"[preflight] Diagnóstico {GXX}: {gxx} (target: {target})", flush=True)
+
   return bad
 
 
+# =============================================================================
+# LIMPIEZA EXPLÍCITA DE CACHÉ (MEMORIA + DISCO TEMPORAL)
+# =============================================================================
+def _clear_directory_contents(directory: Path, keep_names: set[str] | None = None) -> None:
+  if not directory.is_dir():
+    return
+  keep = keep_names or set()
+  try:
+    entries = list(directory.iterdir())
+  except OSError:
+    return
+  for item in entries:
+    if item.name in keep:
+      continue
+    try:
+      if item.is_dir() and not item.is_symlink():
+        shutil.rmtree(item, ignore_errors=True)
+      else:
+        item.unlink(missing_ok=True)
+    except OSError:
+      pass
+
+
+def clean_execution_cache(clean_disk: bool = True) -> None:
+  """Limpia explícitamente buffers en memoria y archivos temporales/cachés en disco.
+
+  Se invoca siempre fuera de la región cronometrada entre configuraciones y entre
+  repeticiones para evitar que una ejecución contamine a la siguiente.
+  """
+  if clean_disk:
+    _clear_directory_contents(PRACTICE_OUTPUTS_DIR, keep_names=_KEEP_OUTPUT_FILES)
+    for cache_dir in EXTRA_CACHE_DIRS:
+      _clear_directory_contents(cache_dir)
+  gc.collect()
+
+
+# =============================================================================
+# MODO WORKER (EJECUCIÓN AISLADA POR LOTE DE TAREAS DE UNA MISMA CONFIGURACIÓN)
+# =============================================================================
+def _detect_mpi_rank() -> int:
+  for var in ("PMI_RANK", "OMPI_COMM_WORLD_RANK", "MV2_COMM_WORLD_RANK", "MSMPI_RANK", "SLURM_PROCID"):
+    val = os.environ.get(var)
+    if val is not None:
+      try:
+        return int(val)
+      except ValueError:
+        pass
+  return 0
+
+
+def _detect_mpi_local_rank() -> int:
+  for var in ("MPI_LOCALRANKID", "OMPI_COMM_WORLD_LOCAL_RANK", "MV2_COMM_WORLD_LOCAL_RANK", "MSMPI_LOCALRANK"):
+    val = os.environ.get(var)
+    if val is not None:
+      try:
+        return int(val)
+      except ValueError:
+        pass
+  return _detect_mpi_rank()
+
+
 def _run_worker(args: argparse.Namespace) -> int:
-  """Modo worker: ejecuta warm-up + repeticiones en un proceso aislado."""
+  """Ejecuta una cola de pares `(sky_model, problem_size)` dentro de un mismo proceso limpio.
+
+  Fija `HIPATIA_IMPL` y `OMP_NUM_THREADS` antes de importar los módulos del proyecto
+  para que también surtan efecto en nodos remotos lanzados vía `mpiexec` (ej. Tailscale).
+  """
+  os.environ["HIPATIA_IMPL"] = args.impl
+  os.environ["OMP_NUM_THREADS"] = str(args.worker_omp_threads)
+
   register_dll_dirs()
+
+  rank = _detect_mpi_rank()
+  is_local_leader = (_detect_mpi_local_rank() == 0)
+
+  clean_execution_cache(clean_disk=is_local_leader)
 
   load_practice_inputs = importlib.import_module(MODULE_INPUT_LOADER).load_practice_inputs
   exec_mod = importlib.import_module(MODULE_EXECUTION)
@@ -291,7 +427,7 @@ def _run_worker(args: argparse.Namespace) -> int:
   if args.impl not in PY_IMPLS:
     if rad_mod._lib is None or therm_mod._lib is None:
       raise RuntimeError(
-        f"La implementación nativa '{args.impl}' no pudo cargar libhipatia_native.dll/.so"
+        f"La implementación nativa '{args.impl}' no pudo cargar {NATIVE_LIB_NAME}.dll/.so"
       )
 
   orig_geom = exec_mod.run_geometry_model
@@ -322,36 +458,160 @@ def _run_worker(args: argparse.Namespace) -> int:
   exec_mod.run_radiation_model = timed_rad
   exec_mod.run_thermal_model = timed_therm
 
-  total_iters = args.warmup + args.reps
-  for it in range(total_iters):
-    # Carga de entradas fuera de la región cronometrada oficial
-    inputs = load_practice_inputs(sky_model=args.sky_model, problem_size=args.problem_size)
-    timings["view"] = 0.0
-    timings["rad"] = 0.0
-    timings["thermal"] = 0.0
+  tasks: list[dict] = json.loads(args.worker_tasks) if args.worker_tasks else [{
+    "sky_model": args.sky_model,
+    "problem_size": args.problem_size,
+    "reps": args.reps,
+  }]
 
-    t0 = time.perf_counter()
-    exec_mod.execute_models(inputs)
-    t_total = time.perf_counter() - t0
+  # Warm-up ligero único por proceso worker (sobre 'base') salvo que se pida --warmup-per-case.
+  cached_first_key: tuple[str, str] | None = None
+  cached_first_inputs = None
+  if args.warmup > 0 and not args.warmup_per_case and tasks:
+    warm_sky = tasks[0]["sky_model"]
+    warm_size = "base" if tasks[0]["problem_size"] != "base" else tasks[0]["problem_size"]
+    warm_inputs = load_practice_inputs(sky_model=warm_sky, problem_size=warm_size)
+    for _ in range(args.warmup):
+      run_in = copy.deepcopy(warm_inputs)
+      res = exec_mod.execute_models(run_in)
+      del res, run_in
+      clean_execution_cache(clean_disk=is_local_leader)
+    if (warm_sky, warm_size) == (tasks[0]["sky_model"], tasks[0]["problem_size"]):
+      cached_first_key = (warm_sky, warm_size)
+      cached_first_inputs = warm_inputs
+    else:
+      del warm_inputs
+      clean_execution_cache(clean_disk=is_local_leader)
 
-    if it >= args.warmup:
-      row = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "suite": "local",
+  for task in tasks:
+    sky = task["sky_model"]
+    size = task["problem_size"]
+    reps = int(task["reps"])
+
+    if rank == 0:
+      meta = {
+        "suite": args.suite,
         "impl": args.impl,
-        "sky_model": args.sky_model,
-        "problem_size": args.problem_size,
-        "mpi_ranks": 1,
+        "sky_model": sky,
+        "problem_size": size,
+        "mpi_ranks": args.worker_mpi_ranks,
         "omp_threads": args.worker_omp_threads,
-        "rep_id": it - args.warmup + 1,
-        "t_total_s": round(t_total, 6),
-        "t_view_s": round(timings["view"], 6),
-        "t_rad_s": round(timings["rad"], 6),
-        "t_thermal_s": round(timings["thermal"], 6),
+        "reps": reps,
       }
-      print(f"BENCH_ROW:{json.dumps(row)}", flush=True)
+      print(f"BENCH_START:{json.dumps(meta)}", flush=True)
+
+    clean_execution_cache(clean_disk=is_local_leader)
+
+    if cached_first_key == (sky, size) and cached_first_inputs is not None:
+      base_inputs = cached_first_inputs
+      cached_first_inputs = None
+      cached_first_key = None
+    else:
+      base_inputs = load_practice_inputs(sky_model=sky, problem_size=size)
+
+    case_warmups = args.warmup if args.warmup_per_case else 0
+    total_iters = case_warmups + reps
+
+    for it in range(total_iters):
+      clean_execution_cache(clean_disk=is_local_leader)
+      run_inputs = copy.deepcopy(base_inputs)
+      timings["view"] = 0.0
+      timings["rad"] = 0.0
+      timings["thermal"] = 0.0
+
+      t0 = time.perf_counter()
+      res = exec_mod.execute_models(run_inputs)
+      t_total = time.perf_counter() - t0
+
+      del res, run_inputs
+      clean_execution_cache(clean_disk=is_local_leader)
+
+      if it >= case_warmups and rank == 0:
+        row = {
+          "timestamp": datetime.now(timezone.utc).isoformat(),
+          "suite": args.suite,
+          "impl": args.impl,
+          "sky_model": sky,
+          "problem_size": size,
+          "mpi_ranks": args.worker_mpi_ranks,
+          "omp_threads": args.worker_omp_threads,
+          "rep_id": it - case_warmups + 1,
+          "t_total_s": round(t_total, 6),
+          "t_view_s": round(timings["view"], 6),
+          "t_rad_s": round(timings["rad"], 6),
+          "t_thermal_s": round(timings["thermal"], 6),
+        }
+        print(f"BENCH_ROW:{json.dumps(row)}", flush=True)
+
+    del base_inputs
+    clean_execution_cache(clean_disk=is_local_leader)
 
   return 0
+
+
+# =============================================================================
+# PERSISTENCIA INCREMENTAL (MERGE / UPSERT) Y CÁLCULO DE RESÚMENES
+# =============================================================================
+def config_key_from_row(row: dict) -> ConfigKey:
+  """Clave única `(impl, sky_model, problem_size, threads, mpi_ranks)`."""
+  return (
+    str(row["impl"]),
+    str(row["sky_model"]),
+    str(row["problem_size"]),
+    int(row["omp_threads"]),
+    int(row["mpi_ranks"]),
+  )
+
+
+def _config_sort_key(key: ConfigKey) -> tuple[int, str, int, int, int, int]:
+  impl, sky, size, threads, ranks = key
+  impl_idx = ALL_IMPLS.index(impl) if impl in ALL_IMPLS else len(ALL_IMPLS)
+  sky_idx = SKY_ORDER.index(sky) if sky in SKY_ORDER else len(SKY_ORDER)
+  size_idx = SIZE_ORDER.index(size) if size in SIZE_ORDER else len(SIZE_ORDER)
+  return (impl_idx, impl, sky_idx, size_idx, ranks, threads)
+
+
+def _write_csv_atomic(path: Path, fieldnames: Sequence[str], rows: Sequence[dict]) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  tmp_path = path.with_suffix(path.suffix + ".tmp")
+  try:
+    with tmp_path.open("w", newline="", encoding="utf-8") as f:
+      writer = csv.DictWriter(f, fieldnames=fieldnames)
+      writer.writeheader()
+      writer.writerows(rows)
+    os.replace(tmp_path, path)
+  except PermissionError:
+    # Fallback en Windows si otro visor mantiene abierto el CSV en modo lectura
+    if tmp_path.exists():
+      try:
+        tmp_path.unlink()
+      except OSError:
+        pass
+    with path.open("w", newline="", encoding="utf-8") as f:
+      writer = csv.DictWriter(f, fieldnames=fieldnames)
+      writer.writeheader()
+      writer.writerows(rows)
+
+
+def load_raw_by_key(raw_csv: Path) -> dict[ConfigKey, list[dict]]:
+  grouped: dict[ConfigKey, list[dict]] = {}
+  if not raw_csv.is_file():
+    return grouped
+  with raw_csv.open("r", newline="", encoding="utf-8") as f:
+    for row in csv.DictReader(f):
+      if not row.get("impl"):
+        continue
+      grouped.setdefault(config_key_from_row(row), []).append(row)
+  return grouped
+
+
+def save_raw_by_key(raw_csv: Path, raw_by_key: dict[ConfigKey, list[dict]]) -> None:
+  flat_rows: list[dict] = []
+  for key in sorted(raw_by_key.keys(), key=_config_sort_key):
+    rows = sorted(raw_by_key[key], key=lambda r: int(r.get("rep_id", 0)))
+    for r in rows:
+      flat_rows.append({col: r.get(col, "") for col in RAW_FIELDS})
+  _write_csv_atomic(raw_csv, RAW_FIELDS, flat_rows)
 
 
 def _quantile_iqr(values: list[float]) -> float:
@@ -368,33 +628,50 @@ def _quantile_iqr(values: list[float]) -> float:
 
 
 def compute_summary(raw_csv: Path, summary_csv: Path) -> list[dict]:
-  """Calcula estadísticas agregadas, Ganancia de Lenguaje, Speedup y Eficiencia."""
-  out_rows: list[dict] = []
-  if not raw_csv.exists():
-    return out_rows
+  """Fusiona/actualiza `summary_benchmarks.csv` a partir de `raw_benchmarks.csv`.
 
-  groups: dict[tuple, list[dict]] = {}
-  with raw_csv.open("r", newline="", encoding="utf-8") as f:
-    reader = csv.DictReader(f)
-    for row in reader:
-      key = (
-        row["suite"],
-        row["impl"],
-        row["sky_model"],
-        row["problem_size"],
-        int(row["mpi_ranks"]),
-        int(row["omp_threads"]),
-      )
-      groups.setdefault(key, []).append(row)
+  Conserva además filas previas de `summary_benchmarks.csv` cuya clave no exista en
+  `raw_benchmarks.csv`, recalculando Ganancia de Lenguaje, Speedup y Eficiencia globales.
+  """
+  raw_by_key = load_raw_by_key(raw_csv)
 
-  stats_by_key: dict[tuple, dict] = {}
-  for key, rows in groups.items():
+  existing_summary: dict[ConfigKey, dict] = {}
+  if summary_csv.is_file():
+    with summary_csv.open("r", newline="", encoding="utf-8") as f:
+      for row in csv.DictReader(f):
+        if not row.get("impl"):
+          continue
+        existing_summary[config_key_from_row(row)] = row
+
+  stats_by_key: dict[ConfigKey, dict] = {}
+
+  # 1. Filas previas que solo existieran en summary_benchmarks.csv
+  for key, row in existing_summary.items():
+    if key not in raw_by_key:
+      stats_by_key[key] = {
+        "suite": row.get("suite", "mpi" if key[0] == IMPL_MPI else "local"),
+        "n_reps": int(row["n_reps"]),
+        "t_total_mean": float(row["t_total_mean"]),
+        "t_total_median": float(row["t_total_median"]),
+        "t_total_std": float(row["t_total_std"]),
+        "t_total_min": float(row["t_total_min"]),
+        "t_total_max": float(row["t_total_max"]),
+        "t_total_iqr": float(row["t_total_iqr"]),
+        "t_view_mean": float(row["t_view_mean"]),
+        "t_rad_mean": float(row["t_rad_mean"]),
+        "t_thermal_mean": float(row["t_thermal_mean"]),
+      }
+
+  # 2. Estadísticas frescas desde raw_benchmarks.csv (upsert sobre claves existentes)
+  for key, rows in raw_by_key.items():
     totals = [float(r["t_total_s"]) for r in rows]
     views = [float(r["t_view_s"]) for r in rows]
     rads = [float(r["t_rad_s"]) for r in rows]
     therms = [float(r["t_thermal_s"]) for r in rows]
+    suite = rows[-1].get("suite") or ("mpi" if key[0] == IMPL_MPI else "local")
 
     stats_by_key[key] = {
+      "suite": suite,
       "n_reps": len(totals),
       "t_total_mean": statistics.mean(totals),
       "t_total_median": statistics.median(totals),
@@ -407,103 +684,84 @@ def compute_summary(raw_csv: Path, summary_csv: Path) -> list[dict]:
       "t_thermal_mean": statistics.mean(therms),
     }
 
+  if not stats_by_key:
+    return []
+
   # Referencias por (sky_model, problem_size)
   py_ref: dict[tuple[str, str], float] = {}
   cpp1_ref: dict[tuple[str, str], float] = {}
   omp1_ref: dict[tuple[str, str], float] = {}
+  mpi1_ref: dict[tuple[str, str], float] = {}
 
-  for (suite, impl, sky, size, ranks, threads), st in stats_by_key.items():
+  for (impl, sky, size, threads, ranks), st in stats_by_key.items():
     if impl == IMPL_PY:
       py_ref[(sky, size)] = st["t_total_median"]
     elif impl == IMPL_CPP:
       cpp1_ref[(sky, size)] = st["t_total_median"]
-    elif impl == IMPL_OMP and threads == 1:
+    elif impl == IMPL_OMP and threads == 1 and ranks == 1:
       omp1_ref[(sky, size)] = st["t_total_median"]
+    elif impl == IMPL_MPI and threads == 1 and ranks == 1:
+      mpi1_ref[(sky, size)] = st["t_total_median"]
 
-  with summary_csv.open("w", newline="", encoding="utf-8") as f:
-    writer = csv.DictWriter(f, fieldnames=SUMMARY_FIELDS)
-    writer.writeheader()
+  out_rows: list[dict] = []
+  for key in sorted(stats_by_key.keys(), key=_config_sort_key):
+    impl, sky, size, threads, ranks = key
+    st = stats_by_key[key]
+    t_med = st["t_total_median"]
 
-    for key in sorted(stats_by_key.keys()):
-      suite, impl, sky, size, ranks, threads = key
-      st = stats_by_key[key]
-      t_med = st["t_total_median"]
+    t_py = py_ref.get((sky, size))
+    base_cpp = cpp1_ref.get((sky, size)) or omp1_ref.get((sky, size))
 
-      # Ganancia de lenguaje (NO es speedup paralelo): T_Python_1h / T_C++_1h
-      lang_gain = ""
-      t_py = py_ref.get((sky, size))
-      t_cpp1 = cpp1_ref.get((sky, size)) or omp1_ref.get((sky, size))
-      if t_py and t_cpp1 and t_cpp1 > 0 and impl in (IMPL_CPP, IMPL_OMP):
-        lang_gain = f"{t_py / t_cpp1:.4f}" if impl != IMPL_CPP else f"{t_py / t_med:.4f}"
+    lang_gain = ""
+    if t_py and impl != IMPL_PY:
+      if impl == IMPL_CPP and t_med > 0:
+        lang_gain = f"{t_py / t_med:.4f}"
+      elif base_cpp and base_cpp > 0:
+        lang_gain = f"{t_py / base_cpp:.4f}"
 
-      # Speedup paralelo real: S_N = T_C++_1h / T_C++_Nh (numerador siempre C++ en 1 hilo)
-      speedup = ""
-      eff = ""
-      base_t = cpp1_ref.get((sky, size)) or omp1_ref.get((sky, size))
-      if impl == IMPL_CPP:
-        speedup = "1.0000"
-        eff = "1.0000"
-      elif impl == IMPL_OMP:
-        workers = threads
-        if base_t and t_med > 0 and workers > 0:
-          s_n = base_t / t_med
-          speedup = f"{s_n:.4f}"
-          eff = f"{s_n / workers:.4f}"
+    speedup = ""
+    eff = ""
+    if impl == IMPL_CPP:
+      speedup = "1.0000"
+      eff = "1.0000"
+    elif impl in (IMPL_OMP, IMPL_MPI, IMPL_GPU):
+      ref_t = base_cpp or (mpi1_ref.get((sky, size)) if impl == IMPL_MPI else None)
+      workers = threads if impl != IMPL_MPI else (ranks * threads)
+      if ref_t and t_med > 0 and workers > 0:
+        s_n = ref_t / t_med
+        speedup = f"{s_n:.4f}"
+        eff = f"{s_n / workers:.4f}"
 
-      row_out = {
-        "suite": suite,
-        "impl": impl,
-        "sky_model": sky,
-        "problem_size": size,
-        "mpi_ranks": ranks,
-        "omp_threads": threads,
-        "n_reps": st["n_reps"],
-        "t_total_mean": f"{st['t_total_mean']:.6f}",
-        "t_total_median": f"{st['t_total_median']:.6f}",
-        "t_total_std": f"{st['t_total_std']:.6f}",
-        "t_total_min": f"{st['t_total_min']:.6f}",
-        "t_total_max": f"{st['t_total_max']:.6f}",
-        "t_total_iqr": f"{st['t_total_iqr']:.6f}",
-        "t_view_mean": f"{st['t_view_mean']:.6f}",
-        "t_rad_mean": f"{st['t_rad_mean']:.6f}",
-        "t_thermal_mean": f"{st['t_thermal_mean']:.6f}",
-        "language_gain": lang_gain,
-        "speedup_parallel": speedup,
-        "efficiency": eff,
-      }
-      writer.writerow(row_out)
-      out_rows.append(row_out)
+    out_rows.append({
+      "suite": st["suite"],
+      "impl": impl,
+      "sky_model": sky,
+      "problem_size": size,
+      "mpi_ranks": ranks,
+      "omp_threads": threads,
+      "n_reps": st["n_reps"],
+      "t_total_mean": f"{st['t_total_mean']:.6f}",
+      "t_total_median": f"{st['t_total_median']:.6f}",
+      "t_total_std": f"{st['t_total_std']:.6f}",
+      "t_total_min": f"{st['t_total_min']:.6f}",
+      "t_total_max": f"{st['t_total_max']:.6f}",
+      "t_total_iqr": f"{st['t_total_iqr']:.6f}",
+      "t_view_mean": f"{st['t_view_mean']:.6f}",
+      "t_rad_mean": f"{st['t_rad_mean']:.6f}",
+      "t_thermal_mean": f"{st['t_thermal_mean']:.6f}",
+      "language_gain": lang_gain,
+      "speedup_parallel": speedup,
+      "efficiency": eff,
+    })
 
+  _write_csv_atomic(summary_csv, SUMMARY_FIELDS, out_rows)
   return out_rows
 
 
-SIZE_ORDER = ("base", "medium", "large", "xlarge")
-AMDAHL_METRICS = {
-  "total": "t_total_s",
-  "view": "t_view_s",
-  "rad": "t_rad_s",
-  "thermal": "t_thermal_s",
-}
-AMDAHL_FIELDS = [
-  "sky_model",
-  "problem_size",
-  "metric",
-  "omp_threads",
-  "n_reps",
-  "t_median_s",
-  "speedup",
-  "efficiency",
-  "karp_flatt",
-  "serial_fraction_fit",
-  "speedup_amdahl_fit",
-]
-
-
+# =============================================================================
+# CURVA DE AMDAHL (2_OpenMP_Cpp)
+# =============================================================================
 def _fit_serial_fraction(points: list[tuple[int, float]]) -> float | None:
-  """Fracción serie f de la ley de Amdahl, S(N) = 1 / (f + (1 - f) / N), ajustada por mínimos cuadrados.
-
-  Con x = 1/N e y = 1/S se cumple y - x = f * (1 - x), de donde f sale en forma cerrada.
-  """
   num = 0.0
   den = 0.0
   for n, s in points:
@@ -519,23 +777,21 @@ def _fit_serial_fraction(points: list[tuple[int, float]]) -> float | None:
 
 
 def compute_amdahl(raw_csv: Path, out_csv: Path) -> list[dict]:
-  """Curva de Amdahl de 2_OpenMP_Cpp: speedup respecto a OpenMP con 1 hilo.
-
-  Se calcula para el total y para cada uno de los 3 modelos (view, rad, thermal), con la
-  eficiencia, la métrica de Karp-Flatt y el ajuste de la fracción serie de la ley de Amdahl.
-  """
-  if not raw_csv.exists():
+  if not raw_csv.is_file():
     return []
 
   samples: dict[tuple[str, str, int], dict[str, list[float]]] = {}
   with raw_csv.open("r", newline="", encoding="utf-8") as f:
     for row in csv.DictReader(f):
-      if row["impl"] != IMPL_OMP:
+      if row.get("impl") != IMPL_OMP:
         continue
       key = (row["sky_model"], row["problem_size"], int(row["omp_threads"]))
       bucket = samples.setdefault(key, {m: [] for m in AMDAHL_METRICS})
       for metric, col in AMDAHL_METRICS.items():
         bucket[metric].append(float(row[col]))
+
+  if not samples:
+    return []
 
   medians = {key: {m: statistics.median(v) for m, v in b.items()} for key, b in samples.items()}
 
@@ -547,7 +803,7 @@ def compute_amdahl(raw_csv: Path, out_csv: Path) -> list[dict]:
   for sky, size in sorted({(k[0], k[1]) for k in medians}, key=size_key):
     threads_list = sorted(k[2] for k in medians if k[0] == sky and k[1] == size)
     if 1 not in threads_list:
-      continue  # sin la referencia de 1 hilo no hay speedup que calcular
+      continue
 
     for metric in AMDAHL_METRICS:
       t1 = medians[(sky, size, 1)][metric]
@@ -578,15 +834,12 @@ def compute_amdahl(raw_csv: Path, out_csv: Path) -> list[dict]:
           "speedup_amdahl_fit": f"{1.0 / (f_fit + (1.0 - f_fit) / n):.4f}" if f_fit is not None else "",
         })
 
-  with out_csv.open("w", newline="", encoding="utf-8") as f:
-    writer = csv.DictWriter(f, fieldnames=AMDAHL_FIELDS)
-    writer.writeheader()
-    writer.writerows(out_rows)
+  if out_rows:
+    _write_csv_atomic(out_csv, AMDAHL_FIELDS, out_rows)
   return out_rows
 
 
 def plot_amdahl(rows: list[dict], out_dir: Path) -> list[Path] | None:
-  """Una figura por modelo de cielo (un panel por tamaño). Devuelve None si no hay matplotlib."""
   try:
     import matplotlib
     matplotlib.use("Agg")
@@ -629,53 +882,173 @@ def plot_amdahl(rows: list[dict], out_dir: Path) -> list[Path] | None:
   return paths
 
 
-def _build_jobs(args: argparse.Namespace) -> list[dict]:
-  jobs: list[dict] = []
-  selected_impls = set(args.impls) if args.impls is not None else set(ALL_IMPLS)
-  omp_counts = sorted(set(args.omp_threads))
-  py_reps = args.python_reps if args.python_reps else args.reps
-
-  def job(impl, sky, size, threads, reps):
-    return {
-      "suite": "local", "impl": impl, "sky_model": sky,
-      "problem_size": size, "mpi_ranks": 1, "omp_threads": threads, "reps": reps,
-    }
-
-  for sky in args.sky_models:
-    for size in args.sizes:
-      if IMPL_PY in selected_impls and not (args.skip_slow_python and size == "xlarge"):
-        jobs.append(job(IMPL_PY, sky, size, 1, py_reps))
-      if IMPL_CPP in selected_impls:
-        jobs.append(job(IMPL_CPP, sky, size, 1, args.reps))
-      if IMPL_OMP in selected_impls:
-        for n_threads in omp_counts:
-          jobs.append(job(IMPL_OMP, sky, size, n_threads, args.reps))
-
-  return jobs
+# =============================================================================
+# PLANIFICACIÓN DE LOTES DE TRABAJOS Y CONSTRUCCIÓN DE COMANDOS MPI / LOCAL
+# =============================================================================
+def _is_msmpi(mpiexec_bin: str) -> bool:
+  resolved = (shutil.which(mpiexec_bin) or mpiexec_bin).lower()
+  if "microsoft mpi" in resolved or "msmpi" in resolved:
+    return True
+  return os.name == "nt" and os.path.isdir(MSMPI_BIN) and "openmpi" not in resolved and "mpich" not in resolved
 
 
-def _job_env(job: dict) -> dict:
-  """Entorno del subproceso (igual que el script original: sin tocar BLAS ni nada más)."""
+def build_mpiexec_command(
+  mpiexec_bin: str,
+  mpi_ranks: int,
+  omp_threads: int,
+  impl: str,
+  worker_cmd: list[str],
+  hostfile: Path | None = None,
+  hosts: str | None = None,
+  mpi_extra_args: str = "",
+) -> list[str]:
+  """Construye la línea de comandos de `mpiexec` compatible con MS-MPI y OpenMPI/MPICH (Tailscale)."""
+  msmpi = _is_msmpi(mpiexec_bin)
+  cmd: list[str] = [mpiexec_bin]
+
+  host_items = [h.strip() for h in (hosts or "").split(",") if h.strip()]
+
+  if msmpi and host_items:
+    # En MS-MPI `-hosts k h1 c1 h2 c2` sustituye a `-n` y reparte ranks por nodo
+    parsed_hosts: list[tuple[str, int | None]] = []
+    for item in host_items:
+      if ":" in item:
+        h_name, h_cnt = item.rsplit(":", 1)
+        parsed_hosts.append((h_name.strip(), int(h_cnt)))
+      else:
+        parsed_hosts.append((item, None))
+    n_hosts = len(parsed_hosts)
+    base_cnt = max(1, mpi_ranks // n_hosts)
+    rem = max(0, mpi_ranks - base_cnt * n_hosts)
+    cmd.extend(["-hosts", str(n_hosts)])
+    for idx, (h_name, explicit_cnt) in enumerate(parsed_hosts):
+      cnt = explicit_cnt if explicit_cnt is not None else (base_cnt + (1 if idx < rem else 0))
+      cmd.extend([h_name, str(cnt)])
+  else:
+    cmd.extend(["-n", str(mpi_ranks)])
+    if hostfile is not None:
+      cmd.extend(["-machinefile" if msmpi else "-hostfile", str(hostfile)])
+    if host_items:
+      cmd.extend(["-host", ",".join(host_items)])
+
+  if msmpi and (hostfile is not None or host_items):
+    cmd.extend(["-env", "HIPATIA_IMPL", impl, "-env", "OMP_NUM_THREADS", str(omp_threads)])
+
+  if mpi_extra_args.strip():
+    extra_tokens = shlex.split(mpi_extra_args, posix=(os.name != "nt"))
+    if os.name == "nt":
+      extra_tokens = [t.strip("\"'") for t in extra_tokens]
+    cmd.extend(extra_tokens)
+
+  cmd.extend(worker_cmd)
+  return cmd
+
+
+def _build_worker_batches(args: argparse.Namespace) -> list[dict]:
+  """Agrupa configuraciones por `(suite, impl, mpi_ranks, omp_threads)` para minimizar subprocesos."""
+  max_cpus = detect_cpu_count()
+  selected_impls = list(args.impls)
+  py_reps = args.python_reps if getattr(args, "python_reps", None) else args.reps
+  skip_slow_py = getattr(args, "skip_slow_python", False)
+
+  # Ordenamos tareas poniendo primero tamaños pequeños ('base') para warm-up instantáneo
+  ordered_sizes = [s for s in SIZE_ORDER if s in args.sizes] + [s for s in args.sizes if s not in SIZE_ORDER]
+  ordered_skies = [s for s in SKY_ORDER if s in args.sky_models] + [s for s in args.sky_models if s not in SKY_ORDER]
+
+  def make_tasks(reps_val: int, is_python: bool = False) -> list[dict]:
+    t_list: list[dict] = []
+    for size in ordered_sizes:
+      if is_python and skip_slow_py and size == "xlarge":
+        continue
+      for sky in ordered_skies:
+        t_list.append({"sky_model": sky, "problem_size": size, "reps": reps_val})
+    return t_list
+
+  batches: list[dict] = []
+
+  for impl in selected_impls:
+    if impl == IMPL_PY:
+      tasks = make_tasks(py_reps, is_python=True)
+      if tasks:
+        batches.append({
+          "suite": "local", "impl": IMPL_PY, "mpi_ranks": 1, "omp_threads": 1, "tasks": tasks,
+        })
+
+    elif impl == IMPL_CPP:
+      tasks = make_tasks(args.reps)
+      if tasks:
+        batches.append({
+          "suite": "local", "impl": IMPL_CPP, "mpi_ranks": 1, "omp_threads": 1, "tasks": tasks,
+        })
+
+    elif impl == IMPL_OMP:
+      omp_list = sorted(set(args.omp_threads if args.omp_threads else DEFAULT_OMP_THREADS))
+      tasks = make_tasks(args.reps)
+      if tasks:
+        for n_threads in omp_list:
+          batches.append({
+            "suite": "local", "impl": IMPL_OMP, "mpi_ranks": 1, "omp_threads": n_threads, "tasks": tasks,
+          })
+
+    elif impl == IMPL_GPU:
+      tasks = make_tasks(args.reps)
+      if tasks:
+        batches.append({
+          "suite": "local", "impl": IMPL_GPU, "mpi_ranks": 1, "omp_threads": max_cpus, "tasks": tasks,
+        })
+
+    elif impl == IMPL_MPI:
+      ranks_list = list(dict.fromkeys(getattr(args, "mpi_ranks", DEFAULT_MPI_RANKS)))
+      explicit_omp = getattr(args, "omp_threads", None)
+      tasks = make_tasks(args.reps)
+      if tasks:
+        for ranks in ranks_list:
+          omp_candidates = (
+            sorted(set(explicit_omp))
+            if explicit_omp is not None
+            else [max(1, max_cpus // max(1, ranks))]
+          )
+          for omp_per_rank in omp_candidates:
+            batches.append({
+              "suite": "mpi", "impl": IMPL_MPI,
+              "mpi_ranks": ranks, "omp_threads": omp_per_rank, "tasks": tasks,
+            })
+
+  return batches
+
+
+def _batch_env(batch: dict) -> dict[str, str]:
   env = os.environ.copy()
-  env["HIPATIA_IMPL"] = job["impl"]
-  env["OMP_NUM_THREADS"] = str(job["omp_threads"])
+  env["HIPATIA_IMPL"] = batch["impl"]
+  env["OMP_NUM_THREADS"] = str(batch["omp_threads"])
   env["PYTHONUNBUFFERED"] = "1"
   return env
 
 
-def _run_orchestrator(args: argparse.Namespace) -> int:
+# =============================================================================
+# ORQUESTADOR PRINCIPAL
+# =============================================================================
+def run_orchestrator(args: argparse.Namespace) -> int:
   max_cpus = detect_cpu_count()
+  args.sizes = resolve_default_sizes(args.sizes)
   ram_gb = detect_total_ram_gb()
-  if ram_gb is not None and ram_gb <= 9.0 and any(s in ("large", "xlarge") for s in args.sizes):
+
+  if ram_gb is not None and ram_gb <= LOW_RAM_THRESHOLD_GB and any(s in ("large", "xlarge") for s in args.sizes):
     print(
-      f"[aviso] RAM física detectada: {ram_gb:.1f} GB (<= 9 GB) y se van a ejecutar 'large'/'xlarge': "
-      "puede haber paginación en disco (swapping) y los tiempos no serían fiables.",
+      f"[aviso] RAM física detectada: {ram_gb:.1f} GB (<= {LOW_RAM_THRESHOLD_GB:.0f} GB) con tamaños 'large'/'xlarge': "
+      "riesgo alto de paginación en disco (swapping).",
       flush=True,
     )
-  if args.omp_threads and max(args.omp_threads) > max_cpus:
+
+  batches = _build_worker_batches(args)
+  if not batches:
+    print("No hay trabajos que ejecutar.")
+    return 0
+
+  omp_sweep = sorted({b["omp_threads"] for b in batches if b["impl"] == IMPL_OMP})
+  if omp_sweep and max(omp_sweep) > max_cpus:
     print(
-      f"[aviso] Se pide hasta {max(args.omp_threads)} hilos pero solo hay {max_cpus} procesadores lógicos: "
-      "los puntos con más hilos que CPUs estarán sobresuscritos y deformarán la curva de Amdahl.",
+      f"[aviso] Se solicitan hasta {max(omp_sweep)} hilos OpenMP en una máquina con {max_cpus} CPUs lógicas.",
       flush=True,
     )
 
@@ -685,141 +1058,196 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
   summary_csv = out_dir / SUMMARY_CSV_NAME
   amdahl_csv = out_dir / AMDAHL_CSV_NAME
 
-  jobs = _build_jobs(args)
-  if not jobs:
-    print("No hay trabajos que ejecutar.")
-    return 0
-
-  print(f"CPUs detectadas: {max_cpus}  ->  OpenMP barrerá "
-        f"{sorted({j['omp_threads'] for j in jobs if j['impl'] == IMPL_OMP})} hilos")
-
   failed: list[str] = []
-  native_impls = sorted({j["impl"] for j in jobs if j["impl"] not in PY_IMPLS})
+  native_impls = sorted({b["impl"] for b in batches if b["impl"] not in PY_IMPLS})
   if native_impls:
     bad_impls = preflight_native(native_impls)
     if bad_impls:
-      print(f"\n[preflight] Se omiten: {', '.join(sorted(bad_impls))}\n", file=sys.stderr, flush=True)
+      print(f"\n[preflight] Se omiten implementaciones con fallo de carga: {', '.join(sorted(bad_impls))}\n",
+            file=sys.stderr, flush=True)
       failed.extend(f"preflight {i}" for i in sorted(bad_impls))
-      jobs = [j for j in jobs if j["impl"] not in bad_impls]
-  if not jobs:
+      batches = [b for b in batches if b["impl"] not in bad_impls]
+
+  mpiexec_bin = getattr(args, "mpiexec", MPIEXEC_DEFAULT)
+  if any(b["suite"] == "mpi" for b in batches) and shutil.which(mpiexec_bin) is None and not Path(mpiexec_bin).is_file():
+    print(f"ERROR: no se encontró '{mpiexec_bin}' en PATH; se omiten los trabajos MPI.", file=sys.stderr, flush=True)
+    failed.append(f"{mpiexec_bin} ausente")
+    batches = [b for b in batches if b["suite"] != "mpi"]
+
+  if not batches:
     return 1
 
-  write_header = not raw_csv.exists() or args.overwrite
-  mode = "w" if args.overwrite else "a"
+  total_configs = sum(len(b["tasks"]) for b in batches)
+  print(
+    f"CPUs lógicas: {max_cpus} | Lotes worker: {len(batches)} | Configuraciones totales: {total_configs}",
+    flush=True,
+  )
 
-  with raw_csv.open(mode, newline="", encoding="utf-8") as f:
-    writer = csv.DictWriter(f, fieldnames=RAW_FIELDS)
-    if write_header:
-      writer.writeheader()
-      f.flush()
+  reset_all = getattr(args, "reset", False) or getattr(args, "overwrite", False)
+  if reset_all:
+    raw_by_key: dict[ConfigKey, list[dict]] = {}
+    for p in (raw_csv, summary_csv, amdahl_csv):
+      if p.is_file():
+        try:
+          p.unlink()
+        except OSError:
+          pass
+  else:
+    raw_by_key = load_raw_by_key(raw_csv)
 
-    interrupted = False
-    for idx, job in enumerate(jobs, start=1):
-      print(
-        f"[{idx}/{len(jobs)}] impl={job['impl']} "
-        f"sky={job['sky_model']} size={job['problem_size']} "
-        f"threads={job['omp_threads']} "
-        f"(warmup={args.warmup}, reps={job['reps']})",
-        flush=True,
+  clean_execution_cache(clean_disk=True)
+
+  engine_script = str(Path(__file__).resolve())
+  config_counter = 0
+  interrupted = False
+  ran_omp = False
+
+  for batch in batches:
+    env = _batch_env(batch)
+    worker_cmd = [
+      sys.executable,
+      engine_script,
+      "--worker",
+      "--suite", batch["suite"],
+      "--impl", batch["impl"],
+      "--worker-mpi-ranks", str(batch["mpi_ranks"]),
+      "--worker-omp-threads", str(batch["omp_threads"]),
+      "--warmup", str(args.warmup),
+      "--worker-tasks", json.dumps(batch["tasks"]),
+    ]
+    if getattr(args, "warmup_per_case", False):
+      worker_cmd.append("--warmup-per-case")
+
+    if batch["suite"] == "mpi":
+      cmd = build_mpiexec_command(
+        mpiexec_bin=mpiexec_bin,
+        mpi_ranks=batch["mpi_ranks"],
+        omp_threads=batch["omp_threads"],
+        impl=batch["impl"],
+        worker_cmd=worker_cmd,
+        hostfile=getattr(args, "hostfile", None),
+        hosts=getattr(args, "hosts", None),
+        mpi_extra_args=getattr(args, "mpi_extra_args", ""),
+      )
+    else:
+      cmd = worker_cmd
+
+    proc = None
+    active_reps_expected = args.reps
+    seen_fresh_keys: set[ConfigKey] = set()
+
+    try:
+      proc = subprocess.Popen(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
       )
 
-      env = _job_env(job)
+      assert proc.stdout is not None
+      other_lines: list[str] = []
 
-      cmd = [
-        sys.executable,
-        str(Path(__file__).resolve()),
-        "--worker",
-        "--impl", job["impl"],
-        "--sky-model", job["sky_model"],
-        "--problem-size", job["problem_size"],
-        "--worker-omp-threads", str(job["omp_threads"]),
-        "--reps", str(job["reps"]),
-        "--warmup", str(args.warmup),
-      ]
+      for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if line.startswith("BENCH_START:"):
+          meta = json.loads(line[len("BENCH_START:"):])
+          config_counter += 1
+          active_reps_expected = int(meta["reps"])
+          rk_info = f"ranks={meta['mpi_ranks']} " if meta["suite"] == "mpi" else ""
+          print(
+            f"[{config_counter}/{total_configs}] impl={meta['impl']} "
+            f"sky={meta['sky_model']} size={meta['problem_size']} "
+            f"{rk_info}threads={meta['omp_threads']} (reps={active_reps_expected})",
+            flush=True,
+          )
+        elif line.startswith("BENCH_ROW:"):
+          row_data = json.loads(line[len("BENCH_ROW:"):])
+          key = config_key_from_row(row_data)
+          if key not in seen_fresh_keys:
+            seen_fresh_keys.add(key)
+            raw_by_key[key] = []
+          raw_by_key[key].append(row_data)
+          save_raw_by_key(raw_csv, raw_by_key)
+          if row_data["impl"] == IMPL_OMP:
+            ran_omp = True
+          print(
+            f"   rep {row_data['rep_id']}/{active_reps_expected}: "
+            f"total={row_data['t_total_s']:.3f}s "
+            f"(view={row_data['t_view_s']:.3f}s, "
+            f"rad={row_data['t_rad_s']:.3f}s, "
+            f"thermal={row_data['t_thermal_s']:.3f}s)",
+            flush=True,
+          )
+        elif line:
+          other_lines.append(raw_line.rstrip("\r\n"))
 
-      proc = None
-      try:
-        proc = subprocess.Popen(
-          cmd,
-          cwd=str(REPO_ROOT),
-          env=env,
-          stdout=subprocess.PIPE,
-          stderr=subprocess.STDOUT,
-          text=True,
-          encoding="utf-8",
-          errors="replace",
-        )
+      rc = proc.wait()
+    except KeyboardInterrupt:
+      print(
+        "\nInterrumpido por el usuario (Ctrl+C): se detiene el proceso actual y se consolidan los CSV.",
+        file=sys.stderr,
+        flush=True,
+      )
+      if proc is not None:
+        proc.terminate()
+        try:
+          proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+          proc.kill()
+      interrupted = True
+      break
+    finally:
+      clean_execution_cache(clean_disk=True)
 
-        assert proc.stdout is not None
-        other_lines: list[str] = []
-        for raw_line in proc.stdout:
-          line = raw_line.strip()
-          if line.startswith("BENCH_ROW:"):
-            row_data = json.loads(line[len("BENCH_ROW:"):])
-            writer.writerow(row_data)
-            f.flush()
-            print(
-              f"   rep {row_data['rep_id']}/{job['reps']}: "
-              f"total={row_data['t_total_s']:.3f}s "
-              f"(view={row_data['t_view_s']:.3f}s, "
-              f"rad={row_data['t_rad_s']:.3f}s, "
-              f"thermal={row_data['t_thermal_s']:.3f}s)",
-              flush=True,
-            )
-          elif line:
-            other_lines.append(raw_line.rstrip("\r\n"))
-
-        rc = proc.wait()
-      except KeyboardInterrupt:
-        print("\nInterrumpido por el usuario (Ctrl+C): se detiene el subproceso y se resumen los datos ya guardados.",
-              file=sys.stderr, flush=True)
-        if proc is not None:
-          proc.terminate()
-          try:
-            proc.wait(timeout=10)
-          except subprocess.TimeoutExpired:
-            proc.kill()
-        interrupted = True
-        break
-      if rc != 0:
-        if other_lines:
-          print("\n".join(other_lines), file=sys.stderr, flush=True)
-        print(f"ERROR: subproceso terminó con código {rc}", file=sys.stderr, flush=True)
-        failed.append(f"{job['impl']} {job['sky_model']} {job['problem_size']} {job['omp_threads']}h")
-        continue  # no abortar toda la suite por un fallo
+    if rc != 0:
+      if other_lines:
+        print("\n".join(other_lines), file=sys.stderr, flush=True)
+      label = f"{batch['impl']} (ranks={batch['mpi_ranks']}, threads={batch['omp_threads']})"
+      print(f"ERROR: lote '{label}' terminó con código {rc}", file=sys.stderr, flush=True)
+      failed.append(label)
 
   rows = compute_summary(raw_csv, summary_csv)
-  if rows:
-    print("\nResumen (medias en s):")
-    print(f"  {'impl':<22}{'sky':<12}{'size':<8}{'thr':>5}{'total':>10}{'view':>9}{'rad':>9}{'thermal':>9}{'speedup':>9}")
-    for r in rows:
-      print(f"  {r['impl']:<22}{r['sky_model']:<12}{r['problem_size']:<8}{r['omp_threads']:>5}"
-            f"{float(r['t_total_mean']):>10.3f}{float(r['t_view_mean']):>9.3f}"
-            f"{float(r['t_rad_mean']):>9.3f}{float(r['t_thermal_mean']):>9.3f}"
-            f"{r['speedup_parallel']:>9}")
+  executed_impls = {b["impl"] for b in batches}
+  shown_rows = [r for r in rows if r["impl"] in executed_impls] or rows
 
-  amdahl_rows = compute_amdahl(raw_csv, amdahl_csv)
+  if shown_rows:
+    print("\nResumen actualizado (medias en s):")
+    print(f"  {'impl':<22}{'sky':<12}{'size':<8}{'rk':>3}{'thr':>5}{'total':>10}{'view':>9}{'rad':>9}{'thermal':>9}{'speedup':>9}")
+    for r in shown_rows:
+      print(
+        f"  {r['impl']:<22}{r['sky_model']:<12}{r['problem_size']:<8}{int(r['mpi_ranks']):>3}{int(r['omp_threads']):>5}"
+        f"{float(r['t_total_mean']):>10.3f}{float(r['t_view_mean']):>9.3f}"
+        f"{float(r['t_rad_mean']):>9.3f}{float(r['t_thermal_mean']):>9.3f}"
+        f"{r['speedup_parallel'] or '-':>9}"
+      )
+
+  amdahl_rows: list[dict] = []
   plots: list[Path] | None = []
-  if amdahl_rows:
-    print("\nCurva de Amdahl OpenMP (speedup del total vs OpenMP con 1 hilo):")
-    curves: dict[tuple[str, str], list[dict]] = {}
-    for r in amdahl_rows:
-      if r["metric"] == "total":
-        curves.setdefault((r["sky_model"], r["problem_size"]), []).append(r)
-    for (sky, size), rs in curves.items():
-      curve = "  ".join(f"{r['omp_threads']}h:{float(r['speedup']):.2f}x" for r in rs)
-      f_fit = rs[0]["serial_fraction_fit"]
-      extra = f"   f_serie={float(f_fit):.3f}" if f_fit != "" else ""
-      print(f"  {sky:<12}{size:<8}{curve}{extra}")
-    plots = plot_amdahl(amdahl_rows, out_dir)
-    if plots is None:
-      print("  (matplotlib no está instalado: no se generan las gráficas; instala con 'pip install matplotlib')")
+  if ran_omp or (IMPL_OMP in executed_impls and raw_csv.is_file()):
+    amdahl_rows = compute_amdahl(raw_csv, amdahl_csv)
+    if amdahl_rows:
+      print("\nCurva de Amdahl OpenMP (speedup del total vs OpenMP con 1 hilo):")
+      curves: dict[tuple[str, str], list[dict]] = {}
+      for r in amdahl_rows:
+        if r["metric"] == "total":
+          curves.setdefault((r["sky_model"], r["problem_size"]), []).append(r)
+      for (sky, size), rs in curves.items():
+        curve = "  ".join(f"{r['omp_threads']}h:{float(r['speedup']):.2f}x" for r in rs)
+        f_fit = rs[0]["serial_fraction_fit"]
+        extra = f"   f_serie={float(f_fit):.3f}" if f_fit != "" else ""
+        print(f"  {sky:<12}{size:<8}{curve}{extra}")
+      plots = plot_amdahl(amdahl_rows, out_dir)
 
-  print(f"\nResultados guardados en:\n  - {raw_csv}\n  - {summary_csv}")
+  print(f"\nResultados consolidados (merge/upsert) en:\n  - {raw_csv}\n  - {summary_csv}")
   if amdahl_rows:
     print(f"  - {amdahl_csv}")
     for p in plots or []:
       print(f"  - {p}")
+
   if interrupted:
     return 130
   if failed:
@@ -828,45 +1256,153 @@ def _run_orchestrator(args: argparse.Namespace) -> int:
   return 0
 
 
-def parse_args() -> argparse.Namespace:
-  parser = argparse.ArgumentParser(description="Suite de Benchmarks Hipatia (Python, C++ secuencial y OpenMP)")
+# =============================================================================
+# CONSTRUCTOR DE CLI COMPARTIDO PARA LOS SCRIPTS ESPECIALIZADOS
+# =============================================================================
+def add_common_arguments(parser: argparse.ArgumentParser) -> None:
   parser.add_argument(
-    "--sizes", nargs="+", choices=SIZE_ORDER,
-    default=list(DEFAULT_SIZES),
-    help="Tamaños a ejecutar (por defecto: base medium large xlarge).",
-  )
-  parser.add_argument(
-    "--impls", nargs="+", choices=ALL_IMPLS,
+    "--sizes",
+    nargs="+",
+    choices=SIZE_ORDER,
     default=None,
-    help="Implementaciones a ejecutar (por defecto las tres).",
+    help="Tamaños del problema (por defecto: todos, o base/medium si RAM física <= 9 GB).",
   )
   parser.add_argument(
-    "--sky-models", nargs="+", choices=("isotropic", "anisotropic"),
-    default=["isotropic", "anisotropic"],
+    "--sky-models",
+    nargs="+",
+    choices=SKY_ORDER,
+    default=list(SKY_ORDER),
+    help="Modelos de cielo a evaluar (por defecto: isotropic anisotropic).",
   )
-  parser.add_argument("--skip-slow-python", action="store_true", help="Omite Python en xlarge (~40 min/rep).")
-  parser.add_argument("--python-reps", type=int, default=None, help="Repeticiones solo para Python (por defecto = --reps).")
-  parser.add_argument("--omp-threads", nargs="+", type=int, default=list(DEFAULT_OMP_THREADS),
-                      help="Hilos OpenMP del barrido de Amdahl (por defecto: 1 2 4 8 12).")
-  parser.add_argument("--warmup", type=int, default=1)
-  parser.add_argument("--reps", type=int, default=DEFAULT_REPS, help="Repeticiones medidas por configuración.")
-  parser.add_argument("--overwrite", action="store_true", help=f"Sobrescribe {RAW_CSV_NAME} en vez de añadir.")
-  parser.add_argument("--output-dir", type=Path, default=RESULTS_DIR)
+  parser.add_argument(
+    "--warmup",
+    type=int,
+    default=1,
+    help="Iteraciones de warm-up por proceso worker sobre tamaño ligero (por defecto: 1).",
+  )
+  parser.add_argument(
+    "--warmup-per-case",
+    action="store_true",
+    help="Ejecuta el warm-up antes de cada tamaño/cielo en vez de una sola vez por proceso worker.",
+  )
+  parser.add_argument(
+    "--reps",
+    type=int,
+    default=DEFAULT_REPS,
+    help=f"Repeticiones cronometradas por configuración (por defecto: {DEFAULT_REPS}).",
+  )
+  parser.add_argument(
+    "--reset",
+    action="store_true",
+    help="Borra por completo los CSV previos antes de medir (por defecto se hace merge/upsert por clave).",
+  )
+  parser.add_argument(
+    "--overwrite",
+    action="store_true",
+    help=argparse.SUPPRESS,
+  )
+  parser.add_argument(
+    "--output-dir",
+    type=Path,
+    default=RESULTS_DIR,
+    help="Directorio de salida para los CSV de resultados (por defecto: benchmarks/results).",
+  )
+
+
+def add_mpi_arguments(parser: argparse.ArgumentParser, default_omp_threads: list[int] | None = None) -> None:
+  parser.add_argument(
+    "--mpi-ranks",
+    nargs="+",
+    type=int,
+    default=list(DEFAULT_MPI_RANKS),
+    help="Número de procesos/ranks MPI a barrer (por defecto: 1 2 4).",
+  )
+  parser.add_argument(
+    "--omp-threads",
+    nargs="+",
+    type=int,
+    default=default_omp_threads,
+    help="Hilos OpenMP por rank MPI (por defecto: auto = CPUs_locales // mpi_ranks).",
+  )
+  parser.add_argument(
+    "--hostfile",
+    type=Path,
+    default=None,
+    help="Ruta a hostfile/machinefile con IPs (ej. Tailscale) para ejecución distribuida con mpiexec.",
+  )
+  parser.add_argument(
+    "--hosts",
+    type=str,
+    default=None,
+    help="Lista de nodos/IPs separados por comas (ej. '100.64.0.1,100.64.0.2' o 'pc1:2,pc2:2').",
+  )
+  parser.add_argument(
+    "--mpi-extra-args",
+    type=str,
+    default="",
+    help="Argumentos adicionales para mpiexec (ej. '--mca btl_tcp_if_include tailscale0').",
+  )
+  parser.add_argument(
+    "--mpiexec",
+    type=str,
+    default=MPIEXEC_DEFAULT,
+    help=f"Ejecutable de MPI launcher (por defecto: {MPIEXEC_DEFAULT}).",
+  )
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+  parser = argparse.ArgumentParser(
+    description="Motor común de Benchmarks Hipatia (excluye 4_GPU_Cpp por defecto; merge/upsert incremental)."
+  )
+  add_common_arguments(parser)
+  parser.add_argument(
+    "--impls",
+    nargs="+",
+    choices=ALL_IMPLS,
+    default=list(LOCAL_IMPLS),
+    help="Implementaciones a ejecutar (por defecto locales: Python, C++ secuencial y OpenMP; 4_GPU_Cpp excluida).",
+  )
+  parser.add_argument(
+    "--skip-slow-python",
+    action="store_true",
+    help="Omite 0_Secuencial_Python en tamaño xlarge.",
+  )
+  parser.add_argument(
+    "--python-reps",
+    type=int,
+    default=None,
+    help="Repeticiones específicas para 0_Secuencial_Python (por defecto = --reps).",
+  )
+  parser.add_argument(
+    "--omp-threads",
+    nargs="+",
+    type=int,
+    default=None,
+    help="Hilos OpenMP (por defecto: 1 2 4 8 12 en 2_OpenMP_Cpp; CPUs // ranks en 3_MPI_Cpp).",
+  )
+  parser.add_argument("--mpi-ranks", nargs="+", type=int, default=list(DEFAULT_MPI_RANKS))
+  parser.add_argument("--hostfile", type=Path, default=None)
+  parser.add_argument("--hosts", type=str, default=None)
+  parser.add_argument("--mpi-extra-args", type=str, default="")
+  parser.add_argument("--mpiexec", type=str, default=MPIEXEC_DEFAULT)
 
   # Argumentos internos del modo worker
   parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+  parser.add_argument("--suite", type=str, default="local", help=argparse.SUPPRESS)
   parser.add_argument("--impl", type=str, default=IMPL_OMP, help=argparse.SUPPRESS)
   parser.add_argument("--sky-model", type=str, default="isotropic", help=argparse.SUPPRESS)
   parser.add_argument("--problem-size", type=str, default="base", help=argparse.SUPPRESS)
+  parser.add_argument("--worker-mpi-ranks", type=int, default=1, help=argparse.SUPPRESS)
   parser.add_argument("--worker-omp-threads", type=int, default=1, help=argparse.SUPPRESS)
-  return parser.parse_args()
+  parser.add_argument("--worker-tasks", type=str, default="", help=argparse.SUPPRESS)
+  return parser.parse_args(argv)
 
 
-def main() -> int:
-  args = parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+  args = parse_args(argv)
   if args.worker:
     return _run_worker(args)
-  return _run_orchestrator(args)
+  return run_orchestrator(args)
 
 
 if __name__ == "__main__":

@@ -35,38 +35,63 @@ def _ordered_sizes(rows: list[dict]) -> list[str]:
 
 def _ordered_skies(rows: list[dict]) -> list[str]:
   present = {r["sky_model"] for r in rows}
-  return [s for s in ("isotropic", "anisotropic") if s in present]
+  ordered = [s for s in ("isotropic", "anisotropic") if s in present]
+  return ordered or sorted(present)
+
+
+def _has_positive(values: list[float]) -> bool:
+  return any(not np.isnan(v) and v > 0 for v in values)
 
 
 def plot_01_language_gain(summary_rows: list[dict], out_dir: Path) -> None:
   """01: Comparativa logarítmica de tiempos y ganancia de lenguaje."""
   skies = _ordered_skies(summary_rows)
+  if not skies:
+    return
   sky = "isotropic" if "isotropic" in skies else skies[0]
   rows = [r for r in summary_rows if r["sky_model"] == sky]
   sizes = _ordered_sizes(rows)
+  if not sizes:
+    return
 
-  py_times, cpp_times, omp_times = [], [], []
-  omp_labels = []
+  has_mpi = any(r["impl"] == "3_MPI_Cpp" for r in rows)
+  py_times, cpp_times, omp_times, mpi_times = [], [], [], []
+  omp_labels, mpi_labels = [], []
   for sz in sizes:
     py_r = [r for r in rows if r["problem_size"] == sz and r["impl"] == "0_Secuencial_Python"]
     cpp_r = [r for r in rows if r["problem_size"] == sz and r["impl"] == "1_Secuencial_Cpp"]
     omp_r = [r for r in rows if r["problem_size"] == sz and r["impl"] == "2_OpenMP_Cpp"]
-    omp_best = max(omp_r, key=lambda r: int(r["omp_threads"])) if omp_r else None
+    mpi_r = [r for r in rows if r["problem_size"] == sz and r["impl"] == "3_MPI_Cpp"]
+    omp_best = min(omp_r, key=lambda r: float(r["t_total_median"])) if omp_r else None
+    mpi_best = min(mpi_r, key=lambda r: float(r["t_total_median"])) if mpi_r else None
 
     py_times.append(float(py_r[0]["t_total_median"]) if py_r else np.nan)
     cpp_times.append(float(cpp_r[0]["t_total_median"]) if cpp_r else np.nan)
     omp_times.append(float(omp_best["t_total_median"]) if omp_best else np.nan)
-    omp_labels.append(f"OpenMP ({omp_best['omp_threads']}h)" if omp_best else "OpenMP")
+    mpi_times.append(float(mpi_best["t_total_median"]) if mpi_best else np.nan)
+    omp_labels.append(f"OpenMP ({omp_best['omp_threads']}h)" if omp_best else "2_OpenMP_Cpp")
+    mpi_labels.append(
+      f"MPI ({mpi_best['mpi_ranks']}r×{mpi_best['omp_threads']}h)" if mpi_best else "3_MPI_Cpp"
+    )
 
   x = np.arange(len(sizes))
-  width = 0.25
+  fig, ax = plt.subplots(figsize=(9.5 if has_mpi else 9, 5.5))
 
-  fig, ax = plt.subplots(figsize=(9, 5.5))
-  b1 = ax.bar(x - width, py_times, width, label="0_Secuencial_Python", color="#4e79a7")
-  b2 = ax.bar(x, cpp_times, width, label="1_Secuencial_Cpp (-O2)", color="#f28e2b")
-  b3 = ax.bar(x + width, omp_times, width, label=omp_labels[0] if omp_labels else "2_OpenMP_Cpp", color="#59a14f")
+  if has_mpi:
+    width = 0.20
+    b1 = ax.bar(x - 1.5 * width, py_times, width, label="0_Secuencial_Python", color="#4e79a7")
+    b2 = ax.bar(x - 0.5 * width, cpp_times, width, label="1_Secuencial_Cpp (-O2)", color="#f28e2b")
+    b3 = ax.bar(x + 0.5 * width, omp_times, width, label=omp_labels[0] if omp_labels else "2_OpenMP_Cpp", color="#59a14f")
+    b4 = ax.bar(x + 1.5 * width, mpi_times, width, label=mpi_labels[0] if mpi_labels else "3_MPI_Cpp", color="#76b7b2")
+  else:
+    width = 0.25
+    b1 = ax.bar(x - width, py_times, width, label="0_Secuencial_Python", color="#4e79a7")
+    b2 = ax.bar(x, cpp_times, width, label="1_Secuencial_Cpp (-O2)", color="#f28e2b")
+    b3 = ax.bar(x + width, omp_times, width, label=omp_labels[0] if omp_labels else "2_OpenMP_Cpp", color="#59a14f")
+    b4 = None
 
-  ax.set_yscale("log")
+  if _has_positive(py_times + cpp_times + omp_times + mpi_times):
+    ax.set_yscale("log")
   ax.set_xticks(x)
   ax.set_xticklabels(sizes)
   ax.set_ylabel("Tiempo total [s] (escala log)")
@@ -94,6 +119,15 @@ def plot_01_language_gain(summary_rows: list[dict], out_dir: Path) -> None:
         textcoords="offset points",
         ha="center", va="bottom", fontsize=8, fontweight="bold", color="#2c6b27",
       )
+    if b4 is not None and not np.isnan(py_times[i]) and not np.isnan(mpi_times[i]) and mpi_times[i] > 0:
+      gain_mpi = py_times[i] / mpi_times[i]
+      ax.annotate(
+        f"{gain_mpi:.1f}x",
+        xy=(b4[i].get_x() + b4[i].get_width() / 2, mpi_times[i]),
+        xytext=(0, 4),
+        textcoords="offset points",
+        ha="center", va="bottom", fontsize=8, fontweight="bold", color="#236b66",
+      )
 
   fig.tight_layout()
   fig.savefig(out_dir / "01_language_gain_bar.png", dpi=300)
@@ -103,6 +137,8 @@ def plot_01_language_gain(summary_rows: list[dict], out_dir: Path) -> None:
 def plot_02_amdahl(summary_rows: list[dict], out_dir: Path) -> None:
   """02: Escalabilidad Fuerte (Amdahl) - Speedup S_N y Eficiencia E_N vs hilos OpenMP."""
   skies = _ordered_skies(summary_rows)
+  if not skies:
+    return
   sky = "isotropic" if "isotropic" in skies else skies[0]
   rows = [r for r in summary_rows if r["sky_model"] == sky and r["impl"] == "2_OpenMP_Cpp"]
   sizes = _ordered_sizes(rows)
@@ -149,6 +185,8 @@ def plot_02_amdahl(summary_rows: list[dict], out_dir: Path) -> None:
 def plot_03_gustafson(summary_rows: list[dict], out_dir: Path) -> None:
   """03: Escalabilidad por Tamaño (Gustafson) con hilos máximos."""
   skies = _ordered_skies(summary_rows)
+  if not skies:
+    return
   sky = "isotropic" if "isotropic" in skies else skies[0]
   rows = [r for r in summary_rows if r["sky_model"] == sky and r["impl"] == "2_OpenMP_Cpp"]
   sizes = _ordered_sizes(rows)
@@ -209,9 +247,13 @@ def plot_03_gustafson(summary_rows: list[dict], out_dir: Path) -> None:
 def plot_04_boxplots(raw_rows: list[dict], out_dir: Path) -> None:
   """04: Boxplots de dispersión entre repeticiones por configuración y tamaño."""
   skies = _ordered_skies(raw_rows)
+  if not skies:
+    return
   sky = "isotropic" if "isotropic" in skies else skies[0]
   rows = [r for r in raw_rows if r["sky_model"] == sky]
   sizes = _ordered_sizes(rows)
+  if not sizes:
+    return
 
   n_sizes = len(sizes)
   fig, axes = plt.subplots(1, n_sizes, figsize=(4.5 * max(1, n_sizes), 5), squeeze=False)
@@ -221,21 +263,33 @@ def plot_04_boxplots(raw_rows: list[dict], out_dir: Path) -> None:
     sz_rows = [r for r in rows if r["problem_size"] == sz]
 
     configs = []
-    for impl in ("0_Secuencial_Python", "1_Secuencial_Cpp", "2_OpenMP_Cpp"):
+    for impl in ("0_Secuencial_Python", "1_Secuencial_Cpp", "2_OpenMP_Cpp", "3_MPI_Cpp"):
       impl_rows = [r for r in sz_rows if r["impl"] == impl]
       if not impl_rows:
         continue
-      threads_set = sorted({int(r["omp_threads"]) for r in impl_rows})
-      for th in threads_set:
-        vals = [float(r["t_total_s"]) for r in impl_rows if int(r["omp_threads"]) == th]
-        short = "Py" if impl.startswith("0_") else ("C++ 1h" if impl.startswith("1_") else f"OMP {th}h")
+      pairs = sorted({(int(r["mpi_ranks"]), int(r["omp_threads"])) for r in impl_rows})
+      for rk, th in pairs:
+        vals = [
+          float(r["t_total_s"])
+          for r in impl_rows
+          if int(r["mpi_ranks"]) == rk and int(r["omp_threads"]) == th
+        ]
+        if impl.startswith("0_"):
+          short = "Py"
+        elif impl.startswith("1_"):
+          short = "C++ 1h"
+        elif impl.startswith("2_"):
+          short = f"OMP {th}h"
+        else:
+          short = f"MPI {rk}r×{th}h"
         configs.append((short, vals))
 
     if configs:
       labels = [c[0] for c in configs]
       data = [c[1] for c in configs]
       ax.boxplot(data, tick_labels=labels, patch_artist=True)
-      ax.set_yscale("log")
+      if any(v > 0 for vals in data for v in vals):
+        ax.set_yscale("log")
       ax.tick_params(axis="x", rotation=35)
     ax.set_title(f"Tamaño: {sz}")
     ax.set_ylabel("Tiempo total [s] (log)" if idx == 0 else "")
@@ -255,27 +309,34 @@ def plot_05_model_breakdown(summary_rows: list[dict], out_dir: Path) -> None:
   labels, v_vals, r_vals, th_vals = [], [], [], []
   for sz in sizes:
     for sky in skies:
-      omp_rows = [
-        r for r in summary_rows
-        if r["problem_size"] == sz and r["sky_model"] == sky and r["impl"] == "2_OpenMP_Cpp"
-      ]
+      cell_rows = [r for r in summary_rows if r["problem_size"] == sz and r["sky_model"] == sky]
+      omp_rows = [r for r in cell_rows if r["impl"] == "2_OpenMP_Cpp"]
+      cpp_rows = [r for r in cell_rows if r["impl"] == "1_Secuencial_Cpp"]
+      mpi_rows = [r for r in cell_rows if r["impl"] == "3_MPI_Cpp"]
+      py_rows = [r for r in cell_rows if r["impl"] == "0_Secuencial_Python"]
+
       if omp_rows:
         target = max(omp_rows, key=lambda r: int(r["omp_threads"]))
         tag = f"OMP {target['omp_threads']}h"
-      else:
-        cpp_rows = [
-          r for r in summary_rows
-          if r["problem_size"] == sz and r["sky_model"] == sky and r["impl"] == "1_Secuencial_Cpp"
-        ]
-        if not cpp_rows:
-          continue
+      elif cpp_rows:
         target = cpp_rows[0]
         tag = "C++ 1h"
+      elif mpi_rows:
+        target = min(mpi_rows, key=lambda r: float(r["t_total_median"]))
+        tag = f"MPI {target['mpi_ranks']}r×{target['omp_threads']}h"
+      elif py_rows:
+        target = py_rows[0]
+        tag = "Python"
+      else:
+        continue
 
       labels.append(f"{sz}\n{sky[:4]}.\n({tag})")
       v_vals.append(float(target["t_view_mean"]))
       r_vals.append(float(target["t_rad_mean"]))
       th_vals.append(float(target["t_thermal_mean"]))
+
+  if not labels:
+    return
 
   x = np.arange(len(labels))
   v_arr = np.array(v_vals)
