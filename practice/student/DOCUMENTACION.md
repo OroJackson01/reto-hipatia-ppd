@@ -339,4 +339,87 @@ Sin embargo, el análisis de Amdahl revela una fracción serie efectiva $f_{\tex
 3. **Tope de hilos en `thermal_kernel.cpp`:** limitado el equipo por defecto a `std::min(6, omp_get_max_threads())` para evitar la degradación entre 4 y 12 hilos.
 4. **Sincronización de `1_Secuencial_Cpp` y `3_MPI_Cpp`:** flags agresivos homogéneos en los tres `Makefile`s y portado de todas las mejoras de `view_kernel.cpp`, `rad_kernel.cpp` y `thermal_kernel.cpp` a `3_MPI_Cpp`.
 
+---
+
+## 9. Iteración Validada (19/19 Checks OK) y Suite Modular de Benchmarks
+
+### 9.1. Registro de Resultados del Commit: `refactor(benchmarks): separar suites local, python, cpp_local y mpi con limpieza de cache y merge incremental de CSV`
+
+En esta iteración se reestructuró `benchmarks/scripts/` en cuatro suites modulares sobre un motor común (`run_benchmarks_local.py`, `run_benchmarks_python.py`, `run_benchmarks_Cpp_local.py` y `run_benchmarks_mpi.py`) con limpieza explícita de caché/GC entre repeticiones y persistencia *merge/upsert* incremental en `raw_benchmarks.csv` y `summary_benchmarks.csv`, junto con la corrección de acumulación en **FP64 (`double`)** validada con **19/19 checks OK** en todos los tamaños (`base`, `medium`, `large` y `xlarge`, tanto `isotropic` como `anisotropic`).
+
+#### Tabla Completa de Resultados Validados (`run_benchmarks_Cpp_local.py` — Estación de 12 hilos, media de 3 repeticiones)
+
+| Implementación | Cielo (`sky`) | Tamaño (`size`) | Hilos | Total (s) | View (s) | Rad (s) | Thermal (s) | Speedup vs C++ 1h |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1_Secuencial_Cpp` | `isotropic` | `base` | 1 | 4.687 | 1.487 | 3.155 | 0.044 | 1.0000× |
+| `1_Secuencial_Cpp` | `isotropic` | `medium` | 1 | 18.372 | 4.526 | 12.987 | 0.859 | 1.0000× |
+| `1_Secuencial_Cpp` | `isotropic` | `large` | 1 | 110.267 | 16.871 | 65.589 | 27.808 | 1.0000× |
+| `1_Secuencial_Cpp` | `isotropic` | `xlarge` | 1 | 588.762 | 64.148 | 333.088 | 191.526 | 1.0000× |
+| `1_Secuencial_Cpp` | `anisotropic` | `base` | 1 | 7.641 | 1.495 | 6.103 | 0.042 | 1.0000× |
+| `1_Secuencial_Cpp` | `anisotropic` | `medium` | 1 | 28.380 | 4.541 | 22.977 | 0.862 | 1.0000× |
+| `1_Secuencial_Cpp` | `anisotropic` | `large` | 1 | 139.906 | 16.618 | 97.691 | 25.597 | 1.0000× |
+| `1_Secuencial_Cpp` | `anisotropic` | `xlarge` | 1 | 741.380 | 66.265 | 482.930 | 192.185 | 1.0000× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 1 | 4.393 | 1.030 | 3.300 | 0.064 | 1.0667× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 2 | 3.487 | 1.010 | 2.414 | 0.063 | 1.3470× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 4 | 2.785 | 0.996 | 1.725 | 0.064 | 1.6825× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 8 | 2.532 | 0.998 | 1.471 | 0.062 | 1.8450× |
+| `2_OpenMP_Cpp` | `isotropic` | `base` | 12 | 2.528 | 0.997 | 1.467 | 0.063 | 1.8532× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 1 | 17.164 | 2.712 | 13.528 | 0.925 | 1.0708× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 2 | 13.152 | 2.656 | 9.587 | 0.909 | 1.3991× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 4 | 9.868 | 2.593 | 6.386 | 0.890 | 1.8626× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 8 | 8.812 | 2.589 | 5.322 | 0.902 | 2.0889× |
+| `2_OpenMP_Cpp` | `isotropic` | `medium` | 12 | 9.024 | 2.603 | 5.515 | 0.906 | 2.0277× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 1 | 100.946 | 9.472 | 65.051 | 26.422 | 1.0946× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 2 | 70.641 | 9.092 | 46.010 | 15.540 | 1.5642× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 4 | 51.027 | 8.897 | 32.401 | 9.729 | 2.1659× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 8 | 47.081 | 8.873 | 29.128 | 9.080 | 2.3449× |
+| `2_OpenMP_Cpp` | `isotropic` | `large` | 12 | 47.424 | 8.848 | 29.520 | 9.057 | 2.3274× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 1 | 606.198 | 43.243 | 356.958 | 205.997 | 0.9600× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 2 | 396.554 | 40.108 | 247.432 | 109.014 | 1.4933× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 4 | 315.973 | 37.610 | 196.675 | 81.688 | 1.8685× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 8 | 294.931 | 37.277 | 181.880 | 75.774 | 1.9970× |
+| `2_OpenMP_Cpp` | `isotropic` | `xlarge` | 12 | 295.180 | 39.356 | 179.952 | 75.871 | 2.0096× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 1 | 7.263 | 1.026 | 6.174 | 0.063 | 1.0500× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 2 | 5.548 | 1.009 | 4.478 | 0.061 | 1.3745× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 4 | 4.505 | 0.996 | 3.446 | 0.063 | 1.6944× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 8 | 4.072 | 0.994 | 3.014 | 0.063 | 1.8771× |
+| `2_OpenMP_Cpp` | `anisotropic` | `base` | 12 | 3.970 | 0.984 | 2.925 | 0.062 | 1.9226× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 1 | 26.905 | 2.708 | 23.285 | 0.912 | 1.0524× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 2 | 19.441 | 2.639 | 15.890 | 0.912 | 1.4557× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 4 | 14.588 | 2.590 | 11.093 | 0.905 | 1.9411× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 8 | 12.680 | 2.578 | 9.197 | 0.906 | 2.2428× |
+| `2_OpenMP_Cpp` | `anisotropic` | `medium` | 12 | 12.495 | 2.550 | 9.044 | 0.902 | 2.2683× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 1 | 136.185 | 9.628 | 100.131 | 26.425 | 1.0273× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 2 | 91.416 | 9.209 | 66.639 | 15.568 | 1.5300× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 4 | 64.968 | 9.044 | 46.196 | 9.727 | 2.1546× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 8 | 58.761 | 9.003 | 40.706 | 9.052 | 2.3804× |
+| `2_OpenMP_Cpp` | `anisotropic` | `large` | 12 | 58.165 | 9.023 | 40.193 | 8.949 | 2.3943× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 1 | 730.506 | 41.922 | 496.051 | 192.533 | 1.0243× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 2 | 477.752 | 39.384 | 329.784 | 108.583 | 1.5507× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 4 | 368.454 | 39.016 | 247.987 | 81.450 | 2.0051× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 8 | 335.204 | 38.422 | 221.042 | 75.741 | 2.2085× |
+| `2_OpenMP_Cpp` | `anisotropic` | `xlarge` | 12 | 329.158 | 38.919 | 214.460 | 75.779 | 2.2573× |
+
+#### Ajuste de la Curva de Amdahl (`2_OpenMP_Cpp`, *speedup* de mediana respecto a OpenMP 1h)
+
+| Cielo (`sky`) | Tamaño (`size`) | 1h | 2h | 4h | 8h | 12h | Fracción serie ajustada ($f_{\text{serie}}$) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `isotropic` | `base` | 1.00× | 1.26× | 1.58× | 1.73× | 1.74× | **0.530** |
+| `isotropic` | `medium` | 1.00× | 1.31× | 1.74× | 1.95× | 1.89× | **0.464** |
+| `isotropic` | `large` | 1.00× | 1.43× | 1.98× | 2.14× | 2.13× | **0.391** |
+| `isotropic` | `xlarge` | 1.00× | 1.56× | 1.95× | 2.08× | 2.09× | **0.390** |
+| `anisotropic` | `base` | 1.00× | 1.31× | 1.61× | 1.79× | 1.83× | **0.502** |
+| `anisotropic` | `medium` | 1.00× | 1.38× | 1.84× | 2.13× | 2.16× | **0.406** |
+| `anisotropic` | `large` | 1.00× | 1.49× | 2.10× | 2.32× | 2.33× | **0.348** |
+| `anisotropic` | `xlarge` | 1.00× | 1.51× | 1.96× | 2.16× | 2.20× | **0.377** |
+
+### 9.2. Análisis Técnico de Esta Iteración
+
+1. **Compromiso precisión física vs. rendimiento (`19/19 checks OK`):**  
+   Mantener el producto matricial $M = VF \cdot A^{-1}$ en `rad_kernel.cpp` y las reducciones de parches celestes en `view_kernel.cpp` en precisión doble (`double`, FP64) hasta el *cast* final garantiza superar las **19 comprobaciones** del validador oficial en `large` y `xlarge` (reduciendo el error acumulado de `radiation.energy_balance` a `3.51e-03 MWh` frente al umbral `atol = 5.0e-02`), a costa de duplicar el tráfico de memoria en `rad` (`179.95 s` —$\approx 180.0\text{ s}$— en `xlarge` isótropo con 12 hilos). Paralelamente, la paralelización completa de factores de visión reduce `view` hasta `37.28 s–39.36 s` en `xlarge`, rebajando la fracción secuencial de Amdahl hasta $f_{\text{serie}} = 0.348\text{–}0.391$ en `large` y `xlarge`.
+
+2. **Muro de ancho de banda en un único nodo (justificación de MPI):**  
+   En la estación de trabajo de 12 hilos lógicos (6 núcleos físicos + SMT), el rendimiento se estanca a partir de **8 hilos** (`294.93 s` con 8 hilos frente a `295.18 s` con 12 hilos en `xlarge` isótropo; `47.08 s` con 8h frente a `47.42 s` con 12h en `large` isótropo). Esta meseta responde a la saturación del ancho de banda del bus de memoria RAM y de la caché L3 compartida al operar sobre matrices `double` superiores a 1 GB, demostrando que añadir más hilos SMT dentro del mismo *socket* no aporta ancho de banda adicional y justificando el salto a memoria distribuida (`3_MPI_Cpp`) repartiendo las celdas entre múltiples nodos físicos independientes conectados mediante Tailscale.
+
+
 
