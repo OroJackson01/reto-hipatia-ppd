@@ -236,6 +236,17 @@ def _dll_search_dirs() -> list[str]:
     gxx_dir = str(Path(gxx).resolve().parent)
     if gxx_dir not in dirs:
       dirs.insert(0, gxx_dir)
+  cuda_env = os.environ.get("CUDA_PATH")
+  if cuda_env:
+    cuda_bin = str(Path(cuda_env) / "bin")
+    if cuda_bin not in dirs:
+      dirs.append(cuda_bin)
+  cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+  if cuda_root.is_dir():
+    for vdir in sorted(cuda_root.glob("v*/bin"), reverse=True):
+      s_vdir = str(vdir)
+      if s_vdir not in dirs:
+        dirs.append(s_vdir)
   if os.path.isdir(MSMPI_BIN) and MSMPI_BIN not in dirs:
     dirs.append(MSMPI_BIN)
   return [d for d in dirs if os.path.isdir(d)]
@@ -991,11 +1002,13 @@ def _build_worker_batches(args: argparse.Namespace) -> list[dict]:
           })
 
     elif impl == IMPL_GPU:
+      gpu_omp_list = sorted(set(args.omp_threads)) if getattr(args, "omp_threads", None) else [max_cpus]
       tasks = make_tasks(args.reps)
       if tasks:
-        batches.append({
-          "suite": "local", "impl": IMPL_GPU, "mpi_ranks": 1, "omp_threads": max_cpus, "tasks": tasks,
-        })
+        for n_threads in gpu_omp_list:
+          batches.append({
+            "suite": "gpu", "impl": IMPL_GPU, "mpi_ranks": 1, "omp_threads": n_threads, "tasks": tasks,
+          })
 
     elif impl == IMPL_MPI:
       ranks_list = list(dict.fromkeys(getattr(args, "mpi_ranks", DEFAULT_MPI_RANKS)))

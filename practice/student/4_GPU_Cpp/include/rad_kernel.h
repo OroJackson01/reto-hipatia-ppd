@@ -3,12 +3,12 @@
 
 #include "hipatia_types.h"
 
-// Cálculo de irradiancia reflejada mediante acoplamiento óptico precalculado O(N^3 + N^2 * T)
+// Cálculo híbrido CPU+GPU (CUDA FP64 + fallback OpenMP) de irradiancia reflejada O(N^3 + N^2 * T_day)
 int run_reflected_irradiance_c(
     int32_t N,
     int32_t T,
     const float* reflectivities,
-    const float* view_factors,      // N x N row-major
+    const float* view_factors,       // N x N row-major
     const float* beam_irradiance,    // N x T row-major
     const float* diffuse_irradiance, // N x T row-major
     float* reflected_irradiance      // N x T row-major salida
@@ -28,8 +28,5 @@ int run_diffuse_isotropic_c(
     float* diffuse_irradiance,       // N x T salida
     float* unoccluded_diffuse        // N x T salida
 );
-
-// Consulta de métricas de offloading GPU de la última ejecución (PCIe vs Kernel)
-void get_rad_gpu_timings_c(double* t_pcie_s, double* t_kernel_s, int32_t* used_gpu);
 
 #endif // RAD_KERNEL_H

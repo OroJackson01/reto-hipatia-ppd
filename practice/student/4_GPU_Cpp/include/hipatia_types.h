@@ -10,6 +10,18 @@
   #define HIPATIA_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
+// Telemetría desglosada PCIe (Host <-> Device) vs cómputo neto de kernels GPU (Bloque 4)
+struct HipatiaGpuStats {
+    int32_t cuda_compiled;      // 1 si se compiló con nvcc (-DUSE_CUDA=1), 0 si fallback CPU
+    int32_t cuda_runtime_ok;    // 1 si hay GPU CUDA activa en tiempo de ejecución
+    double view_h2d_ms;
+    double view_kernel_ms;
+    double view_d2h_ms;
+    double rad_h2d_ms;
+    double rad_kernel_ms;
+    double rad_d2h_ms;
+};
+
 // Parámetros y matrices planas contiguas row-major para Hipatia Thermal
 struct ThermalInputsPlanar {
     int32_t number_cells;          // N_th

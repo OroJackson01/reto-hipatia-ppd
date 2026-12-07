@@ -3,7 +3,7 @@
 
 #include "hipatia_types.h"
 
-// Función secuencial de alto rendimiento para simulación térmica anual
+// Solver térmico anual mantenido en CPU OpenMP para evitar overhead PCIe en las 8.761 iteraciones horarias
 int run_thermal_model_c(const ThermalInputsPlanar* in, ThermalOutputsPlanar* out);
 
 #endif // THERMAL_KERNEL_H

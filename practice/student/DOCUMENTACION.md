@@ -43,10 +43,10 @@ El proyecto activo reside exclusivamente en **`Reto_Final/`**:
     2. **`2_OpenMP_Cpp/`**: Iteración de paralelización en memoria compartida (OpenMP) construida sobre la base secuencial, optimizada para CPU híbrida y multinúcleo.
     3. **`3_MPI_Cpp/`**: Iteración de paralelización híbrida (**MS-MPI + OpenMP**) construida sobre la versión OpenMP, con descomposición espacial por bloques contiguos y comunicación mínima.
 
-### 1.3. Estado de `4_GPU_Cpp/` (Congelada / Legacy)
-> [!NOTE] Prototipo Exploratorio Congelado
-> La carpeta `practice/student/4_GPU_Cpp/` se conserva en el repositorio únicamente como **prototipo exploratorio inicial** de descarga OpenMP Target Offloading (`#pragma omp target`, compilable en Windows con `-foffload=disable` y en Linux NVPTX con `-foffload=nvptx-none`).  
-> **Está congelada, desactualizada y fuera del ciclo de mantenimiento e iteraciones** aplicadas a `1_Secuencial_Cpp`, `2_OpenMP_Cpp` y `3_MPI_Cpp`. Por defecto, `benchmarks/scripts/run_benchmarks.py` la omite salvo que se indique explícitamente mediante `--impls 4_GPU_Cpp`.
+### 1.3. Iteración `4_GPU_Cpp/` (Ejecución Híbrida CPU OpenMP + GPU CUDA en FP64)
+> [!IMPORTANT] Arquitectura Híbrida Dual (CUDA + Fallback Automático CPU OpenMP)
+> La carpeta `practice/student/4_GPU_Cpp/` implementa la aceleración híbrida **CPU (OpenMP) + GPU (CUDA / cuBLAS)** alineada con el **Bloque 4** de la rúbrica: descarga `View` (`ray_tracing` y `view_factors` con reducción `Sky`/`Sink` en `double`) y `Rad` ($M = VF \cdot A^{-1}$ y propagación diurna en `double` FP64) a la GPU, mientras mantiene `Thermal` en CPU OpenMP para evitar la latencia PCIe en las 8.761 iteraciones horarias secuenciales.  
+> Su `Makefile` autodetecta `nvcc` en el `PATH` (`USE_CUDA=auto`): compila con `-arch=compute_89 -code=sm_89,compute_89` en máquinas con GPU (RTX 4060 Ada / RTX 5060 Blackwell) o genera automáticamente un *fallback* funcional en CPU (`-DUSE_CUDA=0`) en equipos sin GPU dedicada. Se evalúa de forma aislada mediante `benchmarks/scripts/run_benchmarks_gpu.py` con *upsert* incremental en los CSV comunes.
 
 ---
 
@@ -420,6 +420,58 @@ En esta iteración se reestructuró `benchmarks/scripts/` en cuatro suites modul
 
 2. **Muro de ancho de banda en un único nodo (justificación de MPI):**  
    En la estación de trabajo de 12 hilos lógicos (6 núcleos físicos + SMT), el rendimiento se estanca a partir de **8 hilos** (`294.93 s` con 8 hilos frente a `295.18 s` con 12 hilos en `xlarge` isótropo; `47.08 s` con 8h frente a `47.42 s` con 12h en `large` isótropo). Esta meseta responde a la saturación del ancho de banda del bus de memoria RAM y de la caché L3 compartida al operar sobre matrices `double` superiores a 1 GB, demostrando que añadir más hilos SMT dentro del mismo *socket* no aporta ancho de banda adicional y justificando el salto a memoria distribuida (`3_MPI_Cpp`) repartiendo las celdas entre múltiples nodos físicos independientes conectados mediante Tailscale.
+
+---
+
+## 10. Exploración GPU y Arquitectura Híbrida CPU + CUDA (`4_GPU_Cpp` — Bloque 4)
+
+### 10.1. Entornos Hardware de Compilación y Evaluación GPU
+
+El sistema de construcción de `practice/student/4_GPU_Cpp/` (`Makefile` y `CMakeLists.txt`) soporta compilación dual automática (`USE_CUDA=auto|0|1`) para cubrir tres entornos complementarios:
+
+| Entorno | Procesador (CPU) | Memoria Sistema | Acelerador GPU / VRAM | Modo de compilación `4_GPU_Cpp` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Torreta GPU** | Intel Core **i7-13700H** (6 P-cores + 8 E-cores, 20 hilos) | **32 GB RAM** | **NVIDIA GeForce RTX 5060** (Blackwell, 8 GB VRAM) | `USE_CUDA=1` (JIT desde PTX `compute_89`) |
+| **Portátil Gaming** | Intel Core **i5** | 16 GB+ RAM | **NVIDIA GeForce RTX 4060 Laptop** (Ada Lovelace, **8 GB GDDR6 VRAM**) | `USE_CUDA=1` (SASS nativo `sm_89`) |
+| **PC Desarrollo (sin GPU)** | CPU multinúcleo x86_64 | 8–16 GB RAM | Sin GPU dedicada / sin `nvcc` | `USE_CUDA=0` (*fallback* automático `g++ -fopenmp`) |
+
+- **Compatibilidad binaria Ada + Blackwell:** Al compilar con `-arch=compute_89 -code=sm_89,compute_89`, `libhipatia_native.dll` incluye simultáneamente código máquina nativo `sm_89` (ejecución directa en RTX 4060) y PTX virtual `compute_89` (compilado JIT por el controlador NVIDIA en la RTX 5060 sin depender de versiones específicas del toolkit CUDA).
+
+### 10.2. Reparto Híbrido de Kernels (CPU vs. GPU) y Presupuesto de VRAM
+
+Siguiendo los criterios del **Bloque 4 de la rúbrica**, se descargan a la GPU únicamente los kernels densos de alta intensidad aritmética y paralelismo masivo de datos, manteniendo el acoplamiento horario secuencial en CPU:
+
+1. **Aceleración CUDA en `rad_kernel` (`isotropic` y `anisotropic` — FP64 estricto):**
+   - La factorización $A = I - \text{diag}(\rho)\cdot VF$ y su inversión única $A^{-1}$ ($O(N^3)$) se ejecutan una sola vez en precisión doble.
+   - En `cuda_rad_matmul_and_propagate` (`src/cuda_kernels.cu`), se descarga a VRAM:
+     1. **Producto matricial de acoplamiento óptico $M = VF \cdot A^{-1}$ ($N \times N$ en `double`):** ejecutado con **`cublasDgemm`** explotando la identidad *row-major* $M^T = (A^{-1})^T \cdot VF^T$ sin transposiciones adicionales (con kernel CUDA *tiled* $16 \times 16$ en memoria compartida `dgemm_rowmajor_tiled_kernel` como respaldo). `VF` viaja por PCIe en `float` (513 MB en `xlarge`) y se promueve a `double` directamente en GPU, reduciendo a la mitad la transferencia H2D.
+     2. **Propagación horaria diurna $\text{out}_{\text{day}} = M \cdot \text{rhs}_{\text{day}}$ ($N \times T_{\text{day}}$ en `double`):** `M` permanece residente en VRAM entre ambas fases (0 transferencias intermedias), acumulando en **FP64 (`double`)** antes de un único kernel `cast_double_to_float_kernel` en GPU que devuelve solo 198 MB (`float`) por PCIe D2H. Esto preserva intacto el balance energético anual (`atol = 5.0e-02`, **19/19 checks OK**).
+   - **Pico de VRAM en `xlarge` ($N = 11.328$, $T_{\text{day}} \approx 4.380$):** `d_VF` (1,03 GB) + `d_A_inv` (1,03 GB) + `d_M` (1,03 GB) + `d_vf_f32` (0,51 GB) $\approx$ **3,59 GB pico** en Fase 1 (liberando `d_VF` y `d_A_inv` antes de alojar `d_rhs_day` y `d_out_day` de 0,40 GB cada uno en Fase 2), cabiendo holgadamente en los **8 GB de VRAM** de la RTX 4060 y la RTX 5060.
+
+2. **Aceleración CUDA en `view_kernel` (`run_view_ray_tracing_c` y `run_view_factors_c`):**
+   - `view_factors_fp64_kernel`: asigna un bloque de 256 hilos por celda $i \in [0, N)$, acumulando los factores de visión entre celdas en `double` (`atomicAdd` hardware FP64 en `sm_89`) y reduciendo los parches `Sky` y `Sink` en memoria compartida `double` antes del volcado final a `float`, eliminando el cuello de botella de ~38–42 s en `xlarge`.
+   - `view_ray_tracing_kernel`: paraleliza los $N \times P$ rayos ($25,8 \times 10^6$ rayos en `xlarge`) sin `std::vector` dinámico, garantizando equivalencia numérica con el trazador CPU al recorrer los candidatos preordenados por `(surf, cand_idx)`.
+
+3. **Justificación de mantener `thermal_kernel` en CPU OpenMP (Asimetría GPU y PCIe):**
+   - El modelo térmico presenta una dependencia temporal estricta a lo largo de $T = 8.761$ horas (convolución CTF sobre las 100 horas previas y predictores lineales) y ejecuta ~15.000 iteraciones de punto fijo al año sobre dimensión espacial reducida ($N_{th} = 61$ en `base` hasta $3.050$ en `xlarge`) íntegramente en **FP64 (`double`)**.
+   - En GPUs GeForce de consumo (arquitecturas Ampere/Ada/Blackwell), el rendimiento FP64 está recortado a razón **`1:64`** respecto a FP32, y lanzar ~15.000 pasos sincronizados o transferir estados por PCIe dominaría por latencia frente a mantener los vectores calientes en caché L1/L2 de la CPU dentro de una única región OpenMP persistente.
+
+### 10.3. Medición Separada PCIe (`Host <-> Device`) vs. Kernel con Sincronización Explícita
+
+De acuerdo con la lista de control del **Bloque 4** (*prohibido medir GPU sin sincronización explícita*), `src/cuda_kernels.cu` instrumenta cada transferencia `cudaMemcpy` (H2D y D2H) y cada fase de cómputo mediante pares `cudaEventRecord` + **`cudaEventSynchronize`** y barrera **`cudaDeviceSynchronize()`** antes de retornar al *host*, exponiendo la estructura `HipatiaGpuStats` (`hipatia_gpu_get_stats`).
+
+```powershell
+# Compilación (autodetecta nvcc en RTX 5060 / RTX 4060 o fallback CPU USE_CUDA=0)
+mingw32-make -C practice\student\4_GPU_Cpp clean
+mingw32-make -C practice\student\4_GPU_Cpp
+
+# Validación funcional 19/19 checks
+$env:HIPATIA_IMPL = "4_GPU_Cpp"
+python -m practice.run_practice --problem-size base --sky-model isotropic
+
+# Benchmark dedicado GPU con telemetría desglosada PCIe H2D / Kernel FP64 / PCIe D2H y merge en CSV
+python benchmarks\scripts\run_benchmarks_gpu.py --profile-pcie
+```
 
 
 

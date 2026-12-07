@@ -9,7 +9,15 @@ from pathlib import Path
 import numpy as np
 
 if hasattr(os, "add_dll_directory"):
-  for _dll_dir in (r"C:\mingw64\bin", r"C:\Program Files\Microsoft MPI\Bin"):
+  _extra_dll_dirs = [r"C:\mingw64\bin", r"C:\Program Files\Microsoft MPI\Bin"]
+  _cuda_env = os.environ.get("CUDA_PATH")
+  if _cuda_env:
+    _extra_dll_dirs.append(os.path.join(_cuda_env, "bin"))
+  _cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+  if _cuda_root.is_dir():
+    for _vdir in sorted(_cuda_root.glob("v*/bin"), reverse=True):
+      _extra_dll_dirs.append(str(_vdir))
+  for _dll_dir in _extra_dll_dirs:
     if os.path.isdir(_dll_dir):
       os.add_dll_directory(_dll_dir)
 
