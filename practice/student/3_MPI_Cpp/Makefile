@@ -66,6 +66,9 @@ all: $(TARGET)
 
 $(TARGET): $(OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LIBS)
+ifeq ($(OS),Windows_NT)
+	@$(MAKE) --no-print-directory copy-runtime
+endif
 
 # -MMD -MP: genera build/*.d para que un cambio en hipatia_mpi.h u otra cabecera recompile
 # lo que depende de ella.
@@ -96,6 +99,21 @@ mpilib: | $(BUILDDIR)
 	@echo Generado $(BUILDDIR)/libmsmpi.a: make MSMPI_LIB=$(BUILDDIR)/libmsmpi.a
 endif
 
+ifeq ($(OS),Windows_NT)
+# DLLs de runtime de MinGW copiadas junto a libhipatia_native.dll: el nodo remoto (procesos lanzados
+# por smpd.exe, sin el PATH del usuario) queda autocontenido. Se buscan en el directorio de g++ y en
+# las rutas habituales x64; se copia lo que exista (ucrt64 de MSYS2 no usa libgcc_s_seh).
+RUNTIME_DLLS = libgomp-1.dll libstdc++-6.dll libwinpthread-1.dll libgcc_s_seh-1.dll
+GXX_PATH := $(firstword $(shell where $(CXX) 2>nul))
+GXX_DIR  := $(if $(GXX_PATH),$(patsubst %/,%,$(dir $(subst \,/,$(GXX_PATH)))))
+RUNTIME_SEARCH = $(GXX_DIR) C:/mingw64/bin C:/msys64/ucrt64/bin C:/msys64/mingw64/bin
+RUNTIME_SRC = $(firstword $(foreach d,$(RUNTIME_SEARCH),$(wildcard $(d)/$(1))))
+
+copy-runtime:
+	@echo Copiando runtime MinGW junto a $(TARGET)
+	$(foreach dll,$(RUNTIME_DLLS),$(if $(call RUNTIME_SRC,$(dll)),@copy /Y "$(subst /,\,$(call RUNTIME_SRC,$(dll)))" "$(dll)" >nul &&) ) @echo Runtime listo
+endif
+
 -include $(DEPS)
 
-.PHONY: all clean mpilib
+.PHONY: all clean mpilib copy-runtime

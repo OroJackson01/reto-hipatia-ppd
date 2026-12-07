@@ -27,6 +27,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   engine.add_mpi_arguments(parser, default_omp_threads=None)
   args = parser.parse_args(argv)
   args.impls = [engine.IMPL_MPI]
+
+  # --hosts "ip1:1,ip2:1" fija 2 slots: cada valor de --mpi-ranks se ajusta a ellos (ranks=1 usa
+  # solo el primer host) y los que excedan los slots se descartan en vez de lanzar mal el lote.
+  slots = engine.total_host_slots(args.hosts)
+  if args.hosts and slots is not None:
+    valid = [r for r in args.mpi_ranks if 1 <= r <= slots]
+    dropped = [r for r in args.mpi_ranks if r not in valid]
+    if dropped:
+      print(
+        f"AVISO: --mpi-ranks {dropped} excede los {slots} slots de --hosts '{args.hosts}'; se omiten.",
+        file=sys.stderr,
+        flush=True,
+      )
+    if not valid:
+      parser.error(f"ningún valor de --mpi-ranks cabe en los {slots} slots de --hosts '{args.hosts}'.")
+    args.mpi_ranks = valid
   return args
 
 

@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import statistics
 import struct
 import subprocess
@@ -252,14 +253,36 @@ def _dll_search_dirs() -> list[str]:
   return [d for d in dirs if os.path.isdir(d)]
 
 
+_DLL_DIR_HANDLES: list[object] = []
+
+
 def register_dll_dirs(extra: list[str] | None = None) -> list[str]:
+  """Registra carpetas de DLL (handles vivos) y las antepone a PATH.
+
+  Python >= 3.8 en Windows ignora PATH para las dependencias de `ctypes.CDLL`, y los procesos
+  lanzados por `smpd.exe` en nodos remotos no heredan el PATH interactivo del usuario.
+  """
   registered: list[str] = []
-  if not hasattr(os, "add_dll_directory"):
+  if os.name != "nt":
     return registered
-  for d in _dll_search_dirs() + (extra or []):
-    if os.path.isdir(d):
-      os.add_dll_directory(d)
-      registered.append(d)
+  seen: set[str] = set()
+  for d in (extra or []) + _dll_search_dirs():
+    key = os.path.normcase(os.path.abspath(d))
+    if not d or key in seen or not os.path.isdir(d):
+      continue
+    seen.add(key)
+    if hasattr(os, "add_dll_directory"):
+      try:
+        _DLL_DIR_HANDLES.append(os.add_dll_directory(d))
+      except OSError:
+        continue
+    registered.append(d)
+  if registered:
+    cur = os.environ.get("PATH", "")
+    cur_keys = {os.path.normcase(os.path.abspath(p)) for p in cur.split(os.pathsep) if p}
+    prepend = [d for d in registered if os.path.normcase(os.path.abspath(d)) not in cur_keys]
+    if prepend:
+      os.environ["PATH"] = os.pathsep.join(prepend) + (os.pathsep + cur if cur else "")
   return registered
 
 
@@ -423,7 +446,8 @@ def _run_worker(args: argparse.Namespace) -> int:
   os.environ["HIPATIA_IMPL"] = args.impl
   os.environ["OMP_NUM_THREADS"] = str(args.worker_omp_threads)
 
-  register_dll_dirs()
+  native = native_library_for(args.impl) if args.impl not in PY_IMPLS else None
+  dll_dirs = register_dll_dirs([str(native.parent)] if native else None)
 
   rank = _detect_mpi_rank()
   is_local_leader = (_detect_mpi_local_rank() == 0)
@@ -437,8 +461,14 @@ def _run_worker(args: argparse.Namespace) -> int:
 
   if args.impl not in PY_IMPLS:
     if rad_mod._lib is None or therm_mod._lib is None:
+      detail = (
+        getattr(rad_mod, "_LIB_ERROR", None) or getattr(therm_mod, "_LIB_ERROR", None) or "sin detalle"
+      )
       raise RuntimeError(
-        f"La implementación nativa '{args.impl}' no pudo cargar {NATIVE_LIB_NAME}.dll/.so"
+        f"La implementación nativa '{args.impl}' no pudo cargar {NATIVE_LIB_NAME}.dll/.so "
+        f"(rank {rank}, host {socket.gethostname()}, python {sys.executable}, dll={native}, "
+        f"error={detail}, dll_dirs={dll_dirs}). Comprueba que libgomp-1.dll, libstdc++-6.dll, "
+        f"libwinpthread-1.dll y libgcc_s_seh-1.dll estén junto a la DLL (make los copia)."
       )
 
   orig_geom = exec_mod.run_geometry_model
@@ -903,6 +933,69 @@ def _is_msmpi(mpiexec_bin: str) -> bool:
   return os.name == "nt" and os.path.isdir(MSMPI_BIN) and "openmpi" not in resolved and "mpich" not in resolved
 
 
+def parse_hosts(hosts: str | None) -> list[tuple[str, int | None]]:
+  """Parsea 'ip1:1,ip2:2' -> [(ip1, 1), (ip2, 2)] (slots None si no se indican)."""
+  parsed: list[tuple[str, int | None]] = []
+  for item in (hosts or "").split(","):
+    item = item.strip()
+    if not item:
+      continue
+    if ":" in item:
+      h_name, h_cnt = item.rsplit(":", 1)
+      parsed.append((h_name.strip(), int(h_cnt)))
+    else:
+      parsed.append((item, None))
+  return parsed
+
+
+def total_host_slots(hosts: str | None) -> int | None:
+  """Slots totales declarados en --hosts (None si algún host no declara slots)."""
+  parsed = parse_hosts(hosts)
+  if not parsed or any(c is None for _, c in parsed):
+    return None
+  return sum(c for _, c in parsed if c is not None)
+
+
+def allocate_ranks(parsed_hosts: list[tuple[str, int | None]], mpi_ranks: int) -> list[int]:
+  """Reparte `mpi_ranks` entre hosts en round-robin respetando los slots de cada uno.
+
+  Con `ips 1+1` slots: ranks=1 -> [1, 0] (solo el primer nodo), ranks=2 -> [1, 1].
+  Lanza ValueError si `mpi_ranks` excede los slots disponibles (evita oversubscribe silencioso).
+  """
+  caps = [c if c is not None else mpi_ranks for _, c in parsed_hosts]
+  if mpi_ranks > sum(caps):
+    raise ValueError(
+      f"--mpi-ranks {mpi_ranks} excede los slots de --hosts ({sum(caps)}): "
+      f"{','.join(f'{h}:{c}' for h, c in parsed_hosts)}"
+    )
+  counts = [0] * len(parsed_hosts)
+  left = mpi_ranks
+  while left > 0:
+    for i, cap in enumerate(caps):
+      if left > 0 and counts[i] < cap:
+        counts[i] += 1
+        left -= 1
+  return counts
+
+
+def parse_remote_python(spec: str | None) -> tuple[str | None, dict[str, str]]:
+  """'C:\\Python312\\python.exe' (para todos) o 'ip1=C:\\...\\python.exe,ip2=D:\\...\\python.exe'."""
+  default: str | None = None
+  per_host: dict[str, str] = {}
+  if not spec:
+    return default, per_host
+  for item in spec.split(","):
+    item = item.strip()
+    if not item:
+      continue
+    if "=" in item:
+      h, p = item.split("=", 1)
+      per_host[h.strip()] = p.strip().strip("\"'")
+    else:
+      default = item.strip("\"'")
+  return default, per_host
+
+
 def build_mpiexec_command(
   mpiexec_bin: str,
   mpi_ranks: int,
@@ -912,48 +1005,61 @@ def build_mpiexec_command(
   hostfile: Path | None = None,
   hosts: str | None = None,
   mpi_extra_args: str = "",
+  python_by_host: dict[str, str] | None = None,
 ) -> list[str]:
-  """Construye la línea de comandos de `mpiexec` compatible con MS-MPI y OpenMPI/MPICH (Tailscale)."""
+  """Construye la línea de comandos de `mpiexec` compatible con MS-MPI y OpenMPI/MPICH (Tailscale).
+
+  Con `hosts` y MS-MPI, los ranks se ajustan a cada `mpi_ranks` (round-robin respetando slots).
+  Si `python_by_host` define rutas distintas de python.exe por host, se usan bloques MPMD
+  (`-n k -host h python ... : -n k -host h2 python2 ...`).
+  """
   msmpi = _is_msmpi(mpiexec_bin)
   cmd: list[str] = [mpiexec_bin]
+  parsed_hosts = parse_hosts(hosts)
+  python_by_host = python_by_host or {}
 
-  host_items = [h.strip() for h in (hosts or "").split(",") if h.strip()]
+  genv: list[str] = []
+  if msmpi and (hostfile is not None or parsed_hosts):
+    genv = ["-genv", "HIPATIA_IMPL", impl, "-genv", "OMP_NUM_THREADS", str(omp_threads)]
 
-  if msmpi and host_items:
-    # En MS-MPI `-hosts k h1 c1 h2 c2` sustituye a `-n` y reparte ranks por nodo
-    parsed_hosts: list[tuple[str, int | None]] = []
-    for item in host_items:
-      if ":" in item:
-        h_name, h_cnt = item.rsplit(":", 1)
-        parsed_hosts.append((h_name.strip(), int(h_cnt)))
-      else:
-        parsed_hosts.append((item, None))
-    n_hosts = len(parsed_hosts)
-    base_cnt = max(1, mpi_ranks // n_hosts)
-    rem = max(0, mpi_ranks - base_cnt * n_hosts)
-    cmd.extend(["-hosts", str(n_hosts)])
-    for idx, (h_name, explicit_cnt) in enumerate(parsed_hosts):
-      cnt = explicit_cnt if explicit_cnt is not None else (base_cnt + (1 if idx < rem else 0))
+  extra_tokens: list[str] = []
+  if mpi_extra_args.strip():
+    extra_tokens = shlex.split(mpi_extra_args, posix=(os.name != "nt"))
+    if os.name == "nt":
+      extra_tokens = [t.strip("\"'") for t in extra_tokens]
+
+  if parsed_hosts:
+    counts = allocate_ranks(parsed_hosts, mpi_ranks)
+    active = [(h, c) for (h, _), c in zip(parsed_hosts, counts) if c > 0]
+  else:
+    active = []
+
+  if msmpi and active and python_by_host:
+    cmd.extend(genv + extra_tokens)
+    for idx, (h_name, cnt) in enumerate(active):
+      if idx:
+        cmd.append(":")
+      block_cmd = list(worker_cmd)
+      block_cmd[0] = python_by_host.get(h_name, block_cmd[0])
+      cmd.extend(["-n", str(cnt), "-host", h_name, *block_cmd])
+    return cmd
+
+  if msmpi and active:
+    # En MS-MPI `-hosts k h1 c1 h2 c2` sustituye a `-n`: solo se listan hosts con ranks > 0.
+    cmd.extend(["-hosts", str(len(active))])
+    for h_name, cnt in active:
       cmd.extend([h_name, str(cnt)])
   else:
     cmd.extend(["-n", str(mpi_ranks)])
     if hostfile is not None:
       cmd.extend(["-machinefile" if msmpi else "-hostfile", str(hostfile)])
-    if host_items:
-      cmd.extend(["-host", ",".join(host_items)])
+    if active:
+      cmd.extend(["-host", ",".join(f"{h}:{c}" for h, c in active)])
 
-  if msmpi and (hostfile is not None or host_items):
-    cmd.extend(["-env", "HIPATIA_IMPL", impl, "-env", "OMP_NUM_THREADS", str(omp_threads)])
-
-  if mpi_extra_args.strip():
-    extra_tokens = shlex.split(mpi_extra_args, posix=(os.name != "nt"))
-    if os.name == "nt":
-      extra_tokens = [t.strip("\"'") for t in extra_tokens]
-    cmd.extend(extra_tokens)
-
+  cmd.extend(genv)
+  cmd.extend(extra_tokens)
   cmd.extend(worker_cmd)
   return cmd
-
 
 def _build_worker_batches(args: argparse.Namespace) -> list[dict]:
   """Agrupa configuraciones por `(suite, impl, mpi_ranks, omp_threads)` para minimizar subprocesos."""
@@ -1111,6 +1217,11 @@ def run_orchestrator(args: argparse.Namespace) -> int:
   clean_execution_cache(clean_disk=True)
 
   engine_script = str(Path(__file__).resolve())
+  remote_py_default, remote_py_by_host = parse_remote_python(getattr(args, "remote_python", None))
+  remote_root = getattr(args, "remote_repo_root", None)
+  if remote_root:
+    # Misma ruta de script en todos los nodos (el repo local puede estar en otra carpeta/usuario).
+    engine_script = str(Path(remote_root) / "benchmarks" / "scripts" / Path(__file__).name)
   config_counter = 0
   interrupted = False
   ran_omp = False
@@ -1118,7 +1229,7 @@ def run_orchestrator(args: argparse.Namespace) -> int:
   for batch in batches:
     env = _batch_env(batch)
     worker_cmd = [
-      sys.executable,
+      (remote_py_default or sys.executable) if batch["suite"] == "mpi" else sys.executable,
       engine_script,
       "--worker",
       "--suite", batch["suite"],
@@ -1132,16 +1243,23 @@ def run_orchestrator(args: argparse.Namespace) -> int:
       worker_cmd.append("--warmup-per-case")
 
     if batch["suite"] == "mpi":
-      cmd = build_mpiexec_command(
-        mpiexec_bin=mpiexec_bin,
-        mpi_ranks=batch["mpi_ranks"],
-        omp_threads=batch["omp_threads"],
-        impl=batch["impl"],
-        worker_cmd=worker_cmd,
-        hostfile=getattr(args, "hostfile", None),
-        hosts=getattr(args, "hosts", None),
-        mpi_extra_args=getattr(args, "mpi_extra_args", ""),
-      )
+      try:
+        cmd = build_mpiexec_command(
+          mpiexec_bin=mpiexec_bin,
+          mpi_ranks=batch["mpi_ranks"],
+          omp_threads=batch["omp_threads"],
+          impl=batch["impl"],
+          worker_cmd=worker_cmd,
+          hostfile=getattr(args, "hostfile", None),
+          hosts=getattr(args, "hosts", None),
+          mpi_extra_args=getattr(args, "mpi_extra_args", ""),
+          python_by_host=remote_py_by_host,
+        )
+      except ValueError as exc:
+        print(f"ERROR: se omite el lote MPI ranks={batch['mpi_ranks']}: {exc}", file=sys.stderr, flush=True)
+        failed.append(f"mpi ranks={batch['mpi_ranks']} (hosts/slots)")
+        continue
+      print(f"[mpi] {' '.join(cmd[:14])}{' ...' if len(cmd) > 14 else ''}", flush=True)
     else:
       cmd = worker_cmd
 
@@ -1360,6 +1478,21 @@ def add_mpi_arguments(parser: argparse.ArgumentParser, default_omp_threads: list
     type=str,
     default=MPIEXEC_DEFAULT,
     help=f"Ejecutable de MPI launcher (por defecto: {MPIEXEC_DEFAULT}).",
+  )
+  parser.add_argument(
+    "--remote-python",
+    type=str,
+    default=None,
+    help=(
+      "python.exe para los ranks MPI: una ruta para todos los nodos, o 'ip1=ruta1,ip2=ruta2' "
+      "si difiere entre PCs (por defecto: el python local)."
+    ),
+  )
+  parser.add_argument(
+    "--remote-repo-root",
+    type=str,
+    default=None,
+    help="Raíz del repo en los nodos (ej. C:\\Reto) si difiere de la ruta local; fija la ruta del script worker.",
   )
 
 

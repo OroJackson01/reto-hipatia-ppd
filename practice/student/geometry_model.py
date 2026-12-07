@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 from pathlib import Path
 import numpy as np
 
@@ -24,7 +25,18 @@ def _register_native_dll_dirs(student_dir: Path, impl: str) -> None:
     for vdir in sorted(cuda_root.glob("v*"), reverse=True):
       candidates.append(str(vdir / "bin" / "x64"))
       candidates.append(str(vdir / "bin"))
-  candidates.extend([r"C:\mingw64\bin", r"C:\Program Files\Microsoft MPI\Bin"])
+  candidates.extend([
+    str(student_dir / impl),
+    r"C:\mingw64\bin", r"C:\mingw32\bin", r"C:\MinGW\bin",
+    r"C:\msys64\ucrt64\bin", r"C:\msys64\mingw64\bin",
+    os.environ.get("MSMPI_BIN", "").rstrip("\\/"),
+    r"C:\Program Files\Microsoft MPI\Bin",
+    os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),
+  ])
+  # Procesos lanzados por smpd.exe no heredan el PATH interactivo: se resuelve g++ si es visible.
+  _gxx = shutil.which("g++")
+  if _gxx:
+    candidates.append(str(Path(_gxx).resolve().parent))
 
   seen: set[str] = set()
   valid_dirs: list[str] = []
@@ -110,6 +122,7 @@ _CANDIDATES = [
 _DLL_PATH = next((p for p in _CANDIDATES if p.exists()), _CANDIDATES[1])
 
 _lib = None
+_LIB_ERROR = None
 if _IMPL not in ("0_Secuencial_Python", "1_Secuencial_Cpp") and _DLL_PATH.exists():
   try:
     _lib = ctypes.CDLL(str(_DLL_PATH))
@@ -133,8 +146,9 @@ if _IMPL not in ("0_Secuencial_Python", "1_Secuencial_Cpp") and _DLL_PATH.exists
         _lib.hipatia_view_factors_run.restype = ctypes.c_int
     else:
       _lib = None
-  except Exception:
+  except Exception as exc:
     _lib = None
+    _LIB_ERROR = repr(exc)
 
 
 def _ray_tracing_native(district, cells, cell_surface, candidates, shared_wall_cells, contact_cell):
