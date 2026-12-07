@@ -11,10 +11,6 @@
 #include <mutex>
 #include <vector>
 
-#ifdef _OPENMP
-#include <omp.h>
-#endif
-
 namespace {
 
 std::mutex g_stats_mtx;
@@ -116,7 +112,7 @@ __device__ inline double atomic_add_double(double* address, double val) {
 #endif
 
 // =============================================================================
-// Kernels CUDA auxiliares y fallback tiled GEMM en memoria compartida (FP64)
+// Kernels CUDA auxiliares, GEMM row-major FP64 en shared memory y scatter diurno
 // =============================================================================
 __global__ void cast_vf_float_to_double_kernel(size_t n, const float* __restrict src, double* __restrict dst) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -133,33 +129,66 @@ __global__ void cast_double_to_float_kernel(size_t n, const double* __restrict s
     }
 }
 
+// Comprueba si un buffer double contiene al menos un valor distinto de cero (detección de fallo silencioso)
+__global__ void check_any_nonzero_double_kernel(size_t n, const double* __restrict data, int32_t* __restrict out_flag) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t idx = tid; idx < n; idx += stride) {
+        if (fabs(data[idx]) > 0.0) {
+            atomicExch(out_flag, 1);
+            return;
+        }
+    }
+}
+
+// Vuelca out_day[N x T_day] (double, row-major) sobre reflected_out[N x T] (float, row-major, ya a 0.0f)
+__global__ void scatter_day_fp64_to_fp32_kernel(
+    int32_t N,
+    int32_t T,
+    int32_t T_day,
+    const double* __restrict out_day,
+    const int32_t* __restrict day_idx,
+    float* __restrict reflected_out
+) {
+    const int32_t td = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t i = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i < N && td < T_day) {
+        const int32_t t = day_idx[td];
+        reflected_out[static_cast<size_t>(i) * static_cast<size_t>(T) + static_cast<size_t>(t)] =
+            static_cast<float>(out_day[static_cast<size_t>(i) * static_cast<size_t>(T_day) + static_cast<size_t>(td)]);
+    }
+}
+
 constexpr int TILE_DIM = 16;
 
-// Fallback GEMM row-major en FP64 con tiles 16x16 en memoria compartida: C[M x N] = A[M x K] * B[K x N]
+// GEMM row-major exacto en FP64 con tiles 16x16 (+1 padding sin bank conflicts):
+// C[M_rows x N_cols] = A[M_rows x K_dim] * B[K_dim x N_cols]
 __global__ void dgemm_rowmajor_tiled_kernel(
-    int M_rows,
-    int N_cols,
-    int K_dim,
+    int32_t M_rows,
+    int32_t N_cols,
+    int32_t K_dim,
     const double* __restrict A,
     const double* __restrict B,
     double* __restrict C
 ) {
-    __shared__ double sA[TILE_DIM][TILE_DIM];
-    __shared__ double sB[TILE_DIM][TILE_DIM];
+    __shared__ double sA[TILE_DIM][TILE_DIM + 1];
+    __shared__ double sB[TILE_DIM][TILE_DIM + 1];
 
-    const int row = blockIdx.y * TILE_DIM + threadIdx.y;
-    const int col = blockIdx.x * TILE_DIM + threadIdx.x;
+    const int32_t row = static_cast<int32_t>(blockIdx.y * TILE_DIM + threadIdx.y);
+    const int32_t col = static_cast<int32_t>(blockIdx.x * TILE_DIM + threadIdx.x);
     double acc = 0.0;
 
-    const int num_tiles = (K_dim + TILE_DIM - 1) / TILE_DIM;
-    for (int t = 0; t < num_tiles; ++t) {
-        const int a_col = t * TILE_DIM + threadIdx.x;
-        const int b_row = t * TILE_DIM + threadIdx.y;
+    const int32_t num_tiles = (K_dim + TILE_DIM - 1) / TILE_DIM;
+    for (int32_t t = 0; t < num_tiles; ++t) {
+        const int32_t a_col = t * TILE_DIM + static_cast<int32_t>(threadIdx.x);
+        const int32_t b_row = t * TILE_DIM + static_cast<int32_t>(threadIdx.y);
 
         sA[threadIdx.y][threadIdx.x] = (row < M_rows && a_col < K_dim)
-            ? A[static_cast<size_t>(row) * K_dim + a_col] : 0.0;
+            ? A[static_cast<size_t>(row) * static_cast<size_t>(K_dim) + static_cast<size_t>(a_col)]
+            : 0.0;
         sB[threadIdx.y][threadIdx.x] = (b_row < K_dim && col < N_cols)
-            ? B[static_cast<size_t>(b_row) * N_cols + col] : 0.0;
+            ? B[static_cast<size_t>(b_row) * static_cast<size_t>(N_cols) + static_cast<size_t>(col)]
+            : 0.0;
         __syncthreads();
 
         #pragma unroll
@@ -170,7 +199,184 @@ __global__ void dgemm_rowmajor_tiled_kernel(
     }
 
     if (row < M_rows && col < N_cols) {
-        C[static_cast<size_t>(row) * N_cols + col] = acc;
+        C[static_cast<size_t>(row) * static_cast<size_t>(N_cols) + static_cast<size_t>(col)] = acc;
+    }
+}
+
+bool device_buffer_has_nonzero(size_t n, const double* d_buf) {
+    if (n == 0 || !d_buf) return false;
+    DevBuf<int32_t> d_flag;
+    if (!d_flag.alloc(1) || !d_flag.zero()) return false;
+    check_any_nonzero_double_kernel<<<64, 256>>>(n, d_buf, d_flag.ptr);
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        return false;
+    }
+    int32_t h_flag = 0;
+    if (cudaMemcpy(&h_flag, d_flag.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+    }
+    return h_flag != 0;
+}
+
+/**
+ * Producto matricial en precisión doble (FP64) con almacenamiento estrictamente ROW-MAJOR:
+ *   C_row[M_rows x N_cols] = A_row[M_rows x K_dim] * B_row[K_dim x N_cols]
+ *
+ * Equivalencia exacta con cuBLAS (COLUMN-MAJOR) sin transponer buffers en memoria:
+ *   - Un buffer row-major X[R x S] (stride de fila = S) tiene exactamente la misma disposición en
+ *     memoria que X^T[S x R] en column-major con leading dimension ld = S.
+ *   - Como C = A * B  <=>  C^T = B^T * A^T, llamamos a cublasDgemm con:
+ *       transa = CUBLAS_OP_N, transb = CUBLAS_OP_N
+ *       m = N_cols, n = M_rows, k = K_dim
+ *       matriz izquierda  = d_B (dimensiones m x k = N_cols x K_dim, lda = N_cols)
+ *       matriz derecha    = d_A (dimensiones k x n = K_dim x M_rows, ldb = K_dim)
+ *       matriz resultado  = d_C (dimensiones m x n = N_cols x M_rows, ldc = N_cols)
+ *
+ * Si cuBLAS falla (p. ej. falta cublasLt DLL o imagen cubin para la arquitectura GPU) o deja la
+ * salida vacía ante entradas no nulas, ejecuta automáticamente `dgemm_rowmajor_tiled_kernel`.
+ */
+bool run_rowmajor_dgemm_fp64(
+    cublasHandle_t cublas,
+    bool allow_cublas,
+    int32_t M_rows,
+    int32_t N_cols,
+    int32_t K_dim,
+    const double* d_A,
+    const double* d_B,
+    double* d_C,
+    bool expect_nonzero
+) {
+    const size_t out_elems = static_cast<size_t>(M_rows) * static_cast<size_t>(N_cols);
+    cudaGetLastError(); // limpiar cualquier error no-sticky previo
+
+    if (allow_cublas && cublas != nullptr) {
+        const double alpha = 1.0;
+        const double beta = 0.0;
+        const cublasStatus_t st = cublasDgemm(
+            cublas,
+            CUBLAS_OP_N,
+            CUBLAS_OP_N,
+            N_cols,     // m (filas de B^T y C^T en col-major)
+            M_rows,     // n (columnas de A^T y C^T en col-major)
+            K_dim,      // k (dimensión interna común)
+            &alpha,
+            d_B, N_cols, // lda = N_cols
+            d_A, K_dim,  // ldb = K_dim
+            &beta,
+            d_C, N_cols  // ldc = N_cols
+        );
+        const cudaError_t err_launch = cudaGetLastError();
+        const cudaError_t err_sync = cudaDeviceSynchronize();
+        if (st == CUBLAS_STATUS_SUCCESS && err_launch == cudaSuccess && err_sync == cudaSuccess) {
+            if (!expect_nonzero || device_buffer_has_nonzero(out_elems, d_C)) {
+                return true;
+            }
+            if (profile_verbose()) {
+                std::fprintf(stderr, "[CUDA Rad] AVISO: cublasDgemm devolvio matriz nula; activando kernel tiled FP64.\n");
+            }
+        } else if (profile_verbose()) {
+            std::fprintf(
+                stderr,
+                "[CUDA Rad] AVISO: cublasDgemm fallo (status=%d, launch=%d, sync=%d); activando kernel tiled FP64.\n",
+                static_cast<int>(st), static_cast<int>(err_launch), static_cast<int>(err_sync)
+            );
+        }
+        cudaGetLastError(); // limpiar error antes de lanzar el kernel propio
+    }
+
+    dim3 block(TILE_DIM, TILE_DIM);
+    dim3 grid(
+        static_cast<unsigned int>((N_cols + TILE_DIM - 1) / TILE_DIM),
+        static_cast<unsigned int>((M_rows + TILE_DIM - 1) / TILE_DIM)
+    );
+    dgemm_rowmajor_tiled_kernel<<<grid, block>>>(M_rows, N_cols, K_dim, d_A, d_B, d_C);
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        return false;
+    }
+    if (expect_nonzero && !device_buffer_has_nonzero(out_elems, d_C)) {
+        return false;
+    }
+    return true;
+}
+
+// =============================================================================
+// Kernel CUDA: Irradiancia difusa isótropa (acumulación de parches en FP64)
+// =============================================================================
+__global__ void diffuse_isotropic_vf_fp64_kernel(
+    int32_t N,
+    int32_t P,
+    const float* __restrict cell_normals,
+    const float* __restrict patch_dirs,
+    const float* __restrict tau_matrix,
+    const float* __restrict omega_vec,
+    const uint8_t* __restrict sky_mask,
+    double* __restrict vf_sky_occ,
+    double* __restrict vf_sky_unocc
+) {
+    __shared__ double s_occ[256];
+    __shared__ double s_unocc[256];
+
+    const int32_t i = static_cast<int32_t>(blockIdx.x);
+    if (i >= N) return;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const double nx = static_cast<double>(cell_normals[static_cast<size_t>(i) * 3 + 0]);
+    const double ny = static_cast<double>(cell_normals[static_cast<size_t>(i) * 3 + 1]);
+    const double nz = static_cast<double>(cell_normals[static_cast<size_t>(i) * 3 + 2]);
+
+    double local_occ = 0.0;
+    double local_unocc = 0.0;
+
+    for (int32_t p = tid; p < P; p += static_cast<int32_t>(blockDim.x)) {
+        const double px = static_cast<double>(patch_dirs[static_cast<size_t>(p) * 3 + 0]);
+        const double py = static_cast<double>(patch_dirs[static_cast<size_t>(p) * 3 + 1]);
+        const double pz = static_cast<double>(patch_dirs[static_cast<size_t>(p) * 3 + 2]);
+
+        const double dot = nx * px + ny * py + nz * pz;
+        const double cos_theta = (dot > 0.0) ? dot : 0.0;
+        const double w = static_cast<double>(omega_vec[p]);
+        const double tau = static_cast<double>(tau_matrix[static_cast<size_t>(i) * static_cast<size_t>(P) + p]);
+
+        local_occ += cos_theta * tau * w;
+        if (sky_mask[p]) {
+            local_unocc += cos_theta * w;
+        }
+    }
+
+    s_occ[tid] = local_occ;
+    s_unocc[tid] = local_unocc;
+    __syncthreads();
+
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_occ[tid] += s_occ[tid + stride];
+            s_unocc[tid] += s_unocc[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        vf_sky_occ[i] = s_occ[0];
+        vf_sky_unocc[i] = s_unocc[0];
+    }
+}
+
+__global__ void diffuse_isotropic_hourly_kernel(
+    int32_t N,
+    int32_t T,
+    const double* __restrict vf_sky_occ,
+    const double* __restrict vf_sky_unocc,
+    const float* __restrict diffuse_horiz_used,
+    float* __restrict diffuse_irradiance,
+    float* __restrict unoccluded_diffuse
+) {
+    const int32_t t = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t i = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i < N && t < T) {
+        const double d_horiz = static_cast<double>(diffuse_horiz_used[t]);
+        const size_t out_idx = static_cast<size_t>(i) * static_cast<size_t>(T) + static_cast<size_t>(t);
+        diffuse_irradiance[out_idx] = static_cast<float>(vf_sky_occ[i] * d_horiz);
+        unoccluded_diffuse[out_idx] = static_cast<float>(vf_sky_unocc[i] * d_horiz);
     }
 }
 
@@ -436,6 +642,7 @@ bool gpu_is_available() {
         return false;
     }
 
+    cudaSetDevice(0);
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
         std::snprintf(
@@ -488,25 +695,43 @@ int cuda_rad_matmul_and_propagate(
     const int32_t* h_day_idx,
     float* h_reflected_out
 ) {
-    if (!gpu_is_available()) return -1;
+    if (!gpu_is_available() || N <= 0 || T <= 0 || T_day <= 0) return -1;
 
     const size_t Nz = static_cast<size_t>(N);
+    const size_t Tz = static_cast<size_t>(T);
     const size_t Tdz = static_cast<size_t>(T_day);
     const size_t NN = Nz * Nz;
     const size_t NTd = Nz * Tdz;
+    const size_t NT = Nz * Tz;
+
+    // Detectar si las entradas tienen energía radiativa y acoplamiento geométrico no nulos
+    bool vf_has_nonzero = false;
+    for (size_t idx = 0; idx < NN; ++idx) {
+        if (std::fabs(static_cast<double>(h_view_factors[idx])) > 1e-12) {
+            vf_has_nonzero = true;
+            break;
+        }
+    }
+    bool rhs_has_nonzero = false;
+    for (size_t idx = 0; idx < NTd; ++idx) {
+        if (h_rhs_day[idx] > 0.0) {
+            rhs_has_nonzero = true;
+            break;
+        }
+    }
 
     CudaTimer timer;
     double h2d_ms = 0.0;
     double kern_ms = 0.0;
     double d2h_ms = 0.0;
 
-    // 1) Preparar matriz M = VF * A_inv en FP64 en VRAM
+    // 1) Preparar matriz M = VF * A_inv (N x N) en FP64 en VRAM
     DevBuf<float> d_vf_f32;
     DevBuf<double> d_VF;
     DevBuf<double> d_A_inv;
     DevBuf<double> d_M;
 
-    if (!d_vf_f32.alloc(NN) || !d_VF.alloc(NN) || !d_A_inv.alloc(NN) || !d_M.alloc(NN)) {
+    if (!d_vf_f32.alloc(NN) || !d_VF.alloc(NN) || !d_A_inv.alloc(NN) || !d_M.alloc(NN) || !d_M.zero()) {
         return -2;
     }
 
@@ -518,83 +743,65 @@ int cuda_rad_matmul_and_propagate(
     h2d_ms += timer.toc_ms();
 
     cublasHandle_t cublas = nullptr;
-    const bool has_cublas = (cublasCreate(&cublas) == CUBLAS_STATUS_SUCCESS);
+    bool has_cublas = (cublasCreate(&cublas) == CUBLAS_STATUS_SUCCESS);
+    if (has_cublas) {
+        cublasSetStream(cublas, 0);
+        cublasSetPointerMode(cublas, CUBLAS_POINTER_MODE_HOST);
+    }
     const char* force_tiled = std::getenv("HIPATIA_RAD_TILED_KERNEL");
     const bool use_cublas = has_cublas && !(force_tiled && std::strcmp(force_tiled, "1") == 0);
 
     timer.tic();
     {
+        cudaGetLastError();
         const unsigned int blk = 256;
         const unsigned int grd = static_cast<unsigned int>((NN + blk - 1) / blk);
         cast_vf_float_to_double_kernel<<<grd, blk>>>(NN, d_vf_f32.ptr, d_VF.ptr);
-    }
-
-    const double alpha = 1.0;
-    const double beta = 0.0;
-    bool gemm1_ok = false;
-
-    if (use_cublas) {
-        // Identidad row-major: M_row = VF_row * Ainv_row  <=>  M_col^T = Ainv_col^T * VF_col^T
-        if (cublasDgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_N, N, N, N, &alpha, d_A_inv.ptr, N, d_VF.ptr, N, &beta, d_M.ptr, N)
-            == CUBLAS_STATUS_SUCCESS) {
-            gemm1_ok = true;
+        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            if (has_cublas) cublasDestroy(cublas);
+            return -4;
         }
     }
-    if (!gemm1_ok) {
-        dim3 block(TILE_DIM, TILE_DIM);
-        dim3 grid((N + TILE_DIM - 1) / TILE_DIM, (N + TILE_DIM - 1) / TILE_DIM);
-        dgemm_rowmajor_tiled_kernel<<<grid, block>>>(N, N, N, d_VF.ptr, d_A_inv.ptr, d_M.ptr);
-        gemm1_ok = (cudaGetLastError() == cudaSuccess);
-    }
+
+    const bool gemm1_ok = run_rowmajor_dgemm_fp64(
+        cublas, use_cublas,
+        N, N, N,
+        d_VF.ptr, d_A_inv.ptr, d_M.ptr,
+        vf_has_nonzero
+    );
     kern_ms += timer.toc_ms();
 
-    // Liberar de inmediato buffers intermedios antes de alojar rhs_day / out_day
     d_vf_f32.reset();
     d_VF.reset();
     d_A_inv.reset();
 
     if (!gemm1_ok) {
         if (has_cublas) cublasDestroy(cublas);
-        return -4;
+        return -5;
     }
 
     // 2) Propagación horaria diurna en FP64: out_day[N x T_day] = M[N x N] * rhs_day[N x T_day]
     DevBuf<double> d_rhs_day;
     DevBuf<double> d_out_day;
-    if (!d_rhs_day.alloc(NTd) || !d_out_day.alloc(NTd)) {
+    if (!d_rhs_day.alloc(NTd) || !d_out_day.alloc(NTd) || !d_out_day.zero()) {
         if (has_cublas) cublasDestroy(cublas);
-        return -5;
+        return -6;
     }
 
     timer.tic();
     if (cudaMemcpy(d_rhs_day.ptr, h_rhs_day, NTd * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess) {
         if (has_cublas) cublasDestroy(cublas);
-        return -6;
+        return -7;
     }
     h2d_ms += timer.toc_ms();
 
     timer.tic();
-    bool gemm2_ok = false;
-    if (use_cublas) {
-        // out_day_row (N x T_day) = M_row (N x N) * rhs_day_row (N x T_day)
-        if (cublasDgemm(
-                cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                T_day, N, N,
-                &alpha,
-                d_rhs_day.ptr, T_day,
-                d_M.ptr, N,
-                &beta,
-                d_out_day.ptr, T_day
-            ) == CUBLAS_STATUS_SUCCESS) {
-            gemm2_ok = true;
-        }
-    }
-    if (!gemm2_ok) {
-        dim3 block(TILE_DIM, TILE_DIM);
-        dim3 grid((T_day + TILE_DIM - 1) / TILE_DIM, (N + TILE_DIM - 1) / TILE_DIM);
-        dgemm_rowmajor_tiled_kernel<<<grid, block>>>(N, T_day, N, d_M.ptr, d_rhs_day.ptr, d_out_day.ptr);
-        gemm2_ok = (cudaGetLastError() == cudaSuccess);
-    }
+    const bool gemm2_ok = run_rowmajor_dgemm_fp64(
+        cublas, use_cublas,
+        N, T_day, N,
+        d_M.ptr, d_rhs_day.ptr, d_out_day.ptr,
+        vf_has_nonzero && rhs_has_nonzero
+    );
     kern_ms += timer.toc_ms();
 
     if (has_cublas) cublasDestroy(cublas);
@@ -602,40 +809,77 @@ int cuda_rad_matmul_and_propagate(
     d_rhs_day.reset();
 
     if (!gemm2_ok) {
-        return -7;
-    }
-
-    // 3) Cast único FP64 -> FP32 en GPU para reducir a la mitad el ancho de banda PCIe D2H
-    DevBuf<float> d_out_day_f32;
-    if (!d_out_day_f32.alloc(NTd)) {
         return -8;
     }
 
-    timer.tic();
-    {
+    // 3) Scatter + cast único FP64 -> FP32 directamente en GPU a la matriz completa N x T
+    DevBuf<int32_t> d_day_idx;
+    DevBuf<float> d_reflected_out;
+    if (d_day_idx.alloc(Tdz) && d_reflected_out.alloc(NT) && d_reflected_out.zero()) {
+        timer.tic();
+        if (cudaMemcpy(d_day_idx.ptr, h_day_idx, Tdz * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return -9;
+        }
+        h2d_ms += timer.toc_ms();
+
+        timer.tic();
+        cudaGetLastError();
+        dim3 blk2d(32, 8);
+        dim3 grd2d(
+            static_cast<unsigned int>((T_day + blk2d.x - 1) / blk2d.x),
+            static_cast<unsigned int>((N + blk2d.y - 1) / blk2d.y)
+        );
+        scatter_day_fp64_to_fp32_kernel<<<grd2d, blk2d>>>(
+            N, T, T_day, d_out_day.ptr, d_day_idx.ptr, d_reflected_out.ptr
+        );
+        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            return -10;
+        }
+        kern_ms += timer.toc_ms();
+        d_out_day.reset();
+        d_day_idx.reset();
+
+        timer.tic();
+        if (cudaMemcpy(h_reflected_out, d_reflected_out.ptr, NT * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return -11;
+        }
+        cudaDeviceSynchronize();
+        d2h_ms += timer.toc_ms();
+    } else {
+        // Respaldo de bajo consumo VRAM: cast N x T_day en GPU y volcado secuencial limpio en host
+        d_day_idx.reset();
+        d_reflected_out.reset();
+        DevBuf<float> d_out_day_f32;
+        if (!d_out_day_f32.alloc(NTd)) {
+            return -12;
+        }
+
+        timer.tic();
+        cudaGetLastError();
         const unsigned int blk = 256;
         const unsigned int grd = static_cast<unsigned int>((NTd + blk - 1) / blk);
         cast_double_to_float_kernel<<<grd, blk>>>(NTd, d_out_day.ptr, d_out_day_f32.ptr);
-    }
-    kern_ms += timer.toc_ms();
-    d_out_day.reset();
+        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            return -13;
+        }
+        kern_ms += timer.toc_ms();
+        d_out_day.reset();
 
-    std::vector<float> h_out_day_f32(NTd);
-    timer.tic();
-    if (cudaMemcpy(h_out_day_f32.data(), d_out_day_f32.ptr, NTd * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        return -9;
-    }
-    cudaDeviceSynchronize();
-    d2h_ms += timer.toc_ms();
-    d_out_day_f32.reset();
+        std::vector<float> h_out_day_f32(NTd);
+        timer.tic();
+        if (cudaMemcpy(h_out_day_f32.data(), d_out_day_f32.ptr, NTd * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return -14;
+        }
+        cudaDeviceSynchronize();
+        d2h_ms += timer.toc_ms();
+        d_out_day_f32.reset();
 
-    // Volcado paralelo sin carreras a las columnas diurnas (las nocturnas ya son 0.0f)
-#pragma omp parallel for schedule(static) if(N >= 128)
-    for (int i = 0; i < N; ++i) {
-        const float* __restrict src = &h_out_day_f32[static_cast<size_t>(i) * Tdz];
-        float* __restrict dst = &h_reflected_out[static_cast<size_t>(i) * static_cast<size_t>(T)];
-        for (int td = 0; td < T_day; ++td) {
-            dst[h_day_idx[td]] = src[td];
+        for (int32_t i = 0; i < N; ++i) {
+            const float* src = &h_out_day_f32[static_cast<size_t>(i) * Tdz];
+            float* dst = &h_reflected_out[static_cast<size_t>(i) * Tz];
+            for (int32_t td = 0; td < T_day; ++td) {
+                dst[h_day_idx[td]] = src[td];
+            }
         }
     }
 
@@ -652,6 +896,89 @@ int cuda_rad_matmul_and_propagate(
             "[CUDA Rad] N=%d T_day=%d | PCIe H2D=%.2f ms | Kernel(FP64)=%.2f ms | PCIe D2H=%.2f ms\n",
             N, T_day, h2d_ms, kern_ms, d2h_ms
         );
+    }
+    return 0;
+}
+
+// =============================================================================
+// Descarga CUDA para Irradiancia Difusa Isótropa (FP64)
+// =============================================================================
+int cuda_diffuse_isotropic(
+    int32_t N,
+    int32_t P,
+    int32_t T,
+    const float* h_cell_normals,
+    const float* h_patch_dirs,
+    const float* h_tau_matrix,
+    const float* h_omega_vec,
+    const uint8_t* h_sky_mask,
+    const float* h_diffuse_horiz_used,
+    float* h_diffuse_irradiance,
+    float* h_unoccluded_diffuse
+) {
+    if (!gpu_is_available() || N <= 0 || P <= 0 || T <= 0) return -1;
+
+    const size_t Nz = static_cast<size_t>(N);
+    const size_t Pz = static_cast<size_t>(P);
+    const size_t Tz = static_cast<size_t>(T);
+    const size_t NP = Nz * Pz;
+    const size_t NT = Nz * Tz;
+
+    DevBuf<float> d_normals, d_pdirs, d_tau, d_omega, d_dhoriz, d_diff, d_unocc;
+    DevBuf<uint8_t> d_smask;
+    DevBuf<double> d_vocc, d_vunocc;
+
+    if (!d_normals.alloc(Nz * 3) || !d_pdirs.alloc(Pz * 3) || !d_tau.alloc(NP) ||
+        !d_omega.alloc(Pz) || !d_smask.alloc(Pz) || !d_dhoriz.alloc(Tz) ||
+        !d_vocc.alloc(Nz) || !d_vunocc.alloc(Nz) || !d_diff.alloc(NT) || !d_unocc.alloc(NT)) {
+        return -2;
+    }
+
+    CudaTimer timer;
+    timer.tic();
+    if (cudaMemcpy(d_normals.ptr, h_cell_normals, Nz * 3 * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_pdirs.ptr, h_patch_dirs, Pz * 3 * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_tau.ptr, h_tau_matrix, NP * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_omega.ptr, h_omega_vec, Pz * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_smask.ptr, h_sky_mask, Pz * sizeof(uint8_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_dhoriz.ptr, h_diffuse_horiz_used, Tz * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        return -3;
+    }
+    const double h2d_ms = timer.toc_ms();
+
+    timer.tic();
+    cudaGetLastError();
+    diffuse_isotropic_vf_fp64_kernel<<<static_cast<unsigned int>(N), 256>>>(
+        N, P,
+        d_normals.ptr, d_pdirs.ptr, d_tau.ptr, d_omega.ptr, d_smask.ptr,
+        d_vocc.ptr, d_vunocc.ptr
+    );
+    dim3 blk2d(32, 8);
+    dim3 grd2d(
+        static_cast<unsigned int>((T + blk2d.x - 1) / blk2d.x),
+        static_cast<unsigned int>((N + blk2d.y - 1) / blk2d.y)
+    );
+    diffuse_isotropic_hourly_kernel<<<grd2d, blk2d>>>(
+        N, T, d_vocc.ptr, d_vunocc.ptr, d_dhoriz.ptr, d_diff.ptr, d_unocc.ptr
+    );
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        return -4;
+    }
+    const double kern_ms = timer.toc_ms();
+
+    timer.tic();
+    if (cudaMemcpy(h_diffuse_irradiance, d_diff.ptr, NT * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_unoccluded_diffuse, d_unocc.ptr, NT * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return -5;
+    }
+    cudaDeviceSynchronize();
+    const double d2h_ms = timer.toc_ms();
+
+    {
+        std::lock_guard<std::mutex> lk(g_stats_mtx);
+        g_stats.rad_h2d_ms += h2d_ms;
+        g_stats.rad_kernel_ms += kern_ms;
+        g_stats.rad_d2h_ms += d2h_ms;
     }
     return 0;
 }
@@ -699,6 +1026,7 @@ int cuda_view_factors(
     const double h2d_ms = timer.toc_ms();
 
     timer.tic();
+    cudaGetLastError();
     view_factors_fp64_kernel<<<static_cast<unsigned int>(n_cells), 256>>>(
         n_cells, n_patches,
         d_a_all.ptr, d_area_frac.ptr, d_normals.ptr, d_targets.ptr,
@@ -709,7 +1037,7 @@ int cuda_view_factors(
         const unsigned int grd = static_cast<unsigned int>((total_vf + blk - 1) / blk);
         cast_double_to_float_kernel<<<grd, blk>>>(total_vf, d_vf_fp64.ptr, d_vf_f32.ptr);
     }
-    if (cudaGetLastError() != cudaSuccess) {
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         return -4;
     }
     const double kern_ms = timer.toc_ms();
@@ -831,6 +1159,7 @@ int cuda_view_ray_tracing(
     const double h2d_ms = timer.toc_ms();
 
     timer.tic();
+    cudaGetLastError();
     view_ray_tracing_kernel<<<static_cast<unsigned int>(in->n_cells), 256>>>(
         in->n_cells, in->n_patches, in->n_tri_max,
         d_a_all.ptr, d_patch_ord.ptr, d_q_band.ptr, d_band_elev.ptr, d_band_key.ptr,
@@ -841,7 +1170,7 @@ int cuda_view_ray_tracing(
         d_coff.ptr, d_ccells.ptr, d_cmin_inc.ptr, d_cmax_inc.ptr, d_caz_min.ptr, d_caz_max.ptr, d_cwrap.ptr,
         d_out_lbl.ptr, d_out_tau.ptr
     );
-    if (cudaGetLastError() != cudaSuccess) {
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         return -4;
     }
     const double kern_ms = timer.toc_ms();

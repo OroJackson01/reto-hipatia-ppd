@@ -19,17 +19,32 @@ const char* gpu_get_device_name();
 // Devuelve true si hay al menos una GPU CUDA operativa y no se desactivó con HIPATIA_GPU_DISABLE=1
 bool gpu_is_available();
 
-// Descarga a GPU: M = VF * A_inv (FP64) + out_day = M * rhs_day (FP64) + cast final a float
-// Devuelve 0 si tuvo éxito en GPU; != 0 si debe delegar en el fallback OpenMP CPU.
+// Descarga a GPU: M = VF * A_inv (FP64) + out_day = M * rhs_day (FP64) + volcado final a float
+// Devuelve 0 si tuvo éxito verificado en GPU; != 0 si debe delegar en el fallback OpenMP CPU.
 int cuda_rad_matmul_and_propagate(
     int32_t N,
     int32_t T,
     int32_t T_day,
-    const float* h_view_factors,      // N x N (float32)
-    const double* h_A_inv,            // N x N (float64)
-    const double* h_rhs_day,          // N x T_day (float64)
+    const float* h_view_factors,      // N x N row-major (float32)
+    const double* h_A_inv,            // N x N row-major (float64)
+    const double* h_rhs_day,          // N x T_day row-major (float64)
     const int32_t* h_day_idx,         // T_day (int32)
-    float* h_reflected_out            // N x T (float32, inicializado a 0 en horas nocturnas)
+    float* h_reflected_out            // N x T row-major (float32)
+);
+
+// Descarga a GPU: irradiancia difusa isótropa con reducción de parches en double (FP64)
+int cuda_diffuse_isotropic(
+    int32_t N,
+    int32_t P,
+    int32_t T,
+    const float* h_cell_normals,       // N x 3
+    const float* h_patch_dirs,         // P x 3
+    const float* h_tau_matrix,         // N x P
+    const float* h_omega_vec,          // P
+    const uint8_t* h_sky_mask,         // P
+    const float* h_diffuse_horiz_used, // T
+    float* h_diffuse_irradiance,       // N x T salida
+    float* h_unoccluded_diffuse        // N x T salida
 );
 
 // Descarga a GPU: trazado de rayos por (celda origen, parche) en precisión doble IEEE-754

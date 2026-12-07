@@ -12,6 +12,7 @@
 
 /**
  * Inversión Gauss-Jordan con pivoteo parcial en precisión doble (double) para máxima estabilidad.
+ * Sin saltos `break` fuera de constructos OpenMP para compatibilidad estricta con GCC y MSVC /openmp.
  */
 static bool invert_double_matrix(int n, const double* A, double* inv) {
     const size_t w = 2 * (size_t)n;
@@ -32,40 +33,40 @@ static bool invert_double_matrix(int n, const double* A, double* inv) {
         for (int col = 0; col < n; ++col) {
 #pragma omp single
             {
-                int pivot_row = col;
-                double max_val = std::fabs(aug[(size_t)col * w + col]);
-                for (int r = col + 1; r < n; ++r) {
-                    double val = std::fabs(aug[(size_t)r * w + col]);
-                    if (val > max_val) {
-                        max_val = val;
-                        pivot_row = r;
-                    }
-                }
-
-                if (max_val < 1e-15) {
-                    singular = true;
-                } else {
-                    if (pivot_row != col) {
-                        for (int k = 0; k < w_i; ++k) {
-                            std::swap(aug[(size_t)col * w + k], aug[(size_t)pivot_row * w + k]);
+                if (!singular) {
+                    int pivot_row = col;
+                    double max_val = std::fabs(aug[(size_t)col * w + col]);
+                    for (int r = col + 1; r < n; ++r) {
+                        double val = std::fabs(aug[(size_t)r * w + col]);
+                        if (val > max_val) {
+                            max_val = val;
+                            pivot_row = r;
                         }
                     }
 
-                    double* row_p = &aug[(size_t)col * w];
-                    const double inv_pivot = 1.0 / row_p[col];
-                    for (int k = col; k < w_i; ++k) {
-                        row_p[k] *= inv_pivot;
+                    if (max_val < 1e-15) {
+                        singular = true;
+                    } else {
+                        if (pivot_row != col) {
+                            for (int k = 0; k < w_i; ++k) {
+                                std::swap(aug[(size_t)col * w + k], aug[(size_t)pivot_row * w + k]);
+                            }
+                        }
+
+                        double* row_p = &aug[(size_t)col * w];
+                        const double inv_pivot = 1.0 / row_p[col];
+                        for (int k = col; k < w_i; ++k) {
+                            row_p[k] *= inv_pivot;
+                        }
                     }
                 }
-            }
-
-            if (singular) break;
+            } // barrera implícita al final de single
 
             const double* row_c = &aug[(size_t)col * w];
 
 #pragma omp for schedule(static)
             for (int r = 0; r < n; ++r) {
-                if (r == col) continue;
+                if (singular || r == col) continue;
                 double* __restrict row_r = &aug[(size_t)r * w];
                 const double factor = row_r[col];
                 if (std::fabs(factor) > 1e-18) {
@@ -74,7 +75,7 @@ static bool invert_double_matrix(int n, const double* A, double* inv) {
                         row_r[k] -= factor * pc[k];
                     }
                 }
-            }
+            } // barrera implícita al final de for
         }
     }
 
@@ -124,7 +125,7 @@ int run_reflected_irradiance_c(
     }
     std::vector<double>().swap(A);
 
-    // 3. Detectar pasos horarios diurnos (RHS > 0) y compactar rhs_day[N x T_day] en double
+    // 3. Detectar pasos horarios diurnos (RHS(k,t) = (beam+diffuse)*rho(k) > 0) y compactar rhs_day en double
     std::vector<uint8_t> has_rad(Tz, 0);
     for (int k = 0; k < N; ++k) {
         const float* b_row = &beam_irradiance[(size_t)k * T];
@@ -177,6 +178,8 @@ int run_reflected_irradiance_c(
         if (rc_gpu == 0) {
             return 0;
         }
+        // Si fallara en GPU, limpiar buffer de salida antes de ejecutar el fallback CPU OpenMP
+        std::fill(reflected_irradiance, reflected_irradiance + Nz * Tz, 0.0f);
     }
 #endif
 
@@ -257,6 +260,18 @@ int run_diffuse_isotropic_c(
         !diffuse_horiz_used || !diffuse_irradiance || !unoccluded_diffuse) {
         return -1;
     }
+
+#if USE_CUDA
+    if (gpu_is_available()) {
+        if (cuda_diffuse_isotropic(
+                N, P, T,
+                cell_normals, patch_dirs, tau_matrix, omega_vec, sky_mask,
+                diffuse_horiz_used, diffuse_irradiance, unoccluded_diffuse
+            ) == 0) {
+            return 0;
+        }
+    }
+#endif
 
     std::vector<double> vf_sky_occ(N, 0.0);
     std::vector<double> vf_sky_unocc(N, 0.0);

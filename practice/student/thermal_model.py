@@ -8,24 +8,53 @@ import os
 from pathlib import Path
 import numpy as np
 
-if hasattr(os, "add_dll_directory"):
-  _extra_dll_dirs = [r"C:\mingw64\bin", r"C:\Program Files\Microsoft MPI\Bin"]
-  _cuda_env = os.environ.get("CUDA_PATH")
-  if _cuda_env:
-    _extra_dll_dirs.append(os.path.join(_cuda_env, "bin"))
-  _cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
-  if _cuda_root.is_dir():
-    for _vdir in sorted(_cuda_root.glob("v*/bin"), reverse=True):
-      _extra_dll_dirs.append(str(_vdir))
-  for _dll_dir in _extra_dll_dirs:
-    if os.path.isdir(_dll_dir):
-      os.add_dll_directory(_dll_dir)
+_DLL_DIR_HANDLES: list[object] = []
+
+
+def _register_native_dll_dirs(student_dir: Path, impl: str) -> None:
+  candidates: list[str] = [
+    str(student_dir / impl),
+    str(student_dir / "4_GPU_Cpp"),
+  ]
+  cuda_env = os.environ.get("CUDA_PATH")
+  if cuda_env:
+    candidates.append(os.path.join(cuda_env, "bin", "x64"))
+    candidates.append(os.path.join(cuda_env, "bin"))
+  cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+  if cuda_root.is_dir():
+    for vdir in sorted(cuda_root.glob("v*"), reverse=True):
+      candidates.append(str(vdir / "bin" / "x64"))
+      candidates.append(str(vdir / "bin"))
+  candidates.extend([r"C:\mingw64\bin", r"C:\Program Files\Microsoft MPI\Bin"])
+
+  seen: set[str] = set()
+  valid_dirs: list[str] = []
+  for d in candidates:
+    norm = os.path.normcase(os.path.abspath(d))
+    if norm not in seen and os.path.isdir(d):
+      seen.add(norm)
+      valid_dirs.append(d)
+
+  if hasattr(os, "add_dll_directory"):
+    for d in valid_dirs:
+      try:
+        _DLL_DIR_HANDLES.append(os.add_dll_directory(d))
+      except OSError:
+        pass
+
+  if os.name == "nt" and valid_dirs:
+    cur_path = os.environ.get("PATH", "")
+    cur_entries = {os.path.normcase(os.path.abspath(p)) for p in cur_path.split(os.pathsep) if p}
+    prepend = [d for d in valid_dirs if os.path.normcase(os.path.abspath(d)) not in cur_entries]
+    if prepend:
+      os.environ["PATH"] = os.pathsep.join(prepend) + (os.pathsep + cur_path if cur_path else "")
 
 from practice.infrastructure.contracts import ThermalInput, ThermalOutput
 
 # Selector dinámico de implementación: 1_Secuencial_Cpp, 2_OpenMP_Cpp, 3_MPI_Cpp (por defecto)
 _STUDENT_DIR = Path(__file__).resolve().parent
 _IMPL = os.environ.get("HIPATIA_IMPL", "3_MPI_Cpp")
+_register_native_dll_dirs(_STUDENT_DIR, _IMPL)
 _CANDIDATES = [
   _STUDENT_DIR / _IMPL / "libhipatia_native.so",
   _STUDENT_DIR / _IMPL / "libhipatia_native.dll",

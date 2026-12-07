@@ -4,14 +4,12 @@
 # - Autodetecta `nvcc` en PATH (o acepta `USE_CUDA=0` / `USE_CUDA=1` explícito):
 #   * Sin `nvcc` (`USE_CUDA=0`): compila fallback funcional en CPU con `g++ -fopenmp`.
 #   * Con `nvcc` (`USE_CUDA=1`): compila kernels CUDA + cuBLAS con soporte SASS + PTX
-#     (`-arch=compute_89 -code=sm_89,compute_89`), compatible tanto con RTX 4060 (Ada)
-#     como con RTX 5060 (Blackwell vía JIT PTX).
+#     compatible tanto con RTX 4060 (Ada, sm_89) como con RTX 5060 (Blackwell, sm_120).
 # ==============================================================================
 
 CXX      ?= g++
 NVCC     ?= nvcc
 USE_CUDA ?= auto
-CUDA_ARCH ?= -arch=compute_89 -code=sm_89,compute_89
 
 SRCDIR   = src
 INCDIR   = include
@@ -37,6 +35,19 @@ endif
 
 CUDA_ENABLED := $(strip $(NVCC_FOUND))
 
+ifeq ($(CUDA_ENABLED),1)
+    ifeq ($(OS),Windows_NT)
+        HAS_SM120 := $(strip $(shell $(NVCC) --list-gpu-arch 2>nul | findstr compute_120 >nul 2>nul && echo 1 || echo 0))
+    else
+        HAS_SM120 := $(strip $(shell $(NVCC) --list-gpu-arch 2>/dev/null | grep -q compute_120 && echo 1 || echo 0))
+    endif
+    ifeq ($(HAS_SM120),1)
+        CUDA_ARCH ?= -gencode arch=compute_89,code=sm_89 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_89,code=compute_89
+    else
+        CUDA_ARCH ?= -arch=compute_89 -code=sm_89,compute_89
+    endif
+endif
+
 CPP_SOURCES = $(SRCDIR)/hipatia_lib.cpp \
               $(SRCDIR)/view_kernel.cpp \
               $(SRCDIR)/rad_kernel.cpp \
@@ -48,10 +59,10 @@ CU_SOURCES  = $(SRCDIR)/cuda_kernels.cu
 # ------------------------------------------------------------------------------
 ifeq ($(CUDA_ENABLED),1)
     ifeq ($(OS),Windows_NT)
-        # En Windows nvcc emplea el host compiler MSVC (cl.exe) de forma homogénea para evitar
-        # incompatibilidades ABI COFF entre objetos .obj de MSVC y .o de MinGW.
+        # En Windows nvcc emplea MSVC (cl.exe + link.exe); se incluyen explícitamente /MD y
+        # las librerías CRT dinámicas (ucrt/msvcrt/vcruntime) para evitar LNK2019.
         NVCCFLAGS ?= -O3 $(CUDA_ARCH) -DUSE_CUDA=1 -std=c++17 -I$(INCDIR) -Xcompiler "/O2,/openmp,/EHsc,/MD"
-        NVCC_LDFLAGS ?= -shared -lcublas -lcudart
+        NVCC_LDFLAGS ?= -shared -Xcompiler "/MD,/openmp" -Xlinker "/DEFAULTLIB:ucrt.lib,/DEFAULTLIB:msvcrt.lib,/DEFAULTLIB:vcruntime.lib" -lcublas -lcudart
         CPP_OBJS = $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.obj,$(CPP_SOURCES))
         CU_OBJS  = $(BUILDDIR)/cuda_kernels.obj
         OBJECTS  = $(CPP_OBJS) $(CU_OBJS)
@@ -70,7 +81,6 @@ $(BUILDDIR)/%.obj: $(SRCDIR)/%.cu
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
     else
-        # En Linux g++ compila las unidades C++/OpenMP y nvcc compila cuda_kernels.cu
         CUDA_PATH ?= /usr/local/cuda
         CXXFLAGS  ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++17 -fPIC -DUSE_CUDA=1 -I$(INCDIR)
         NVCCFLAGS ?= -O3 $(CUDA_ARCH) -DUSE_CUDA=1 -std=c++17 -I$(INCDIR) -Xcompiler "-O3 -fPIC"

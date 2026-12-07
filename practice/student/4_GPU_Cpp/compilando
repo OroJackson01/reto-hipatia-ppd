@@ -1,0 +1,1 @@
+[4_GPU_Cpp] nvcc no detectado o USE_CUDA=0 - fallback CPU OpenMP (USE_CUDA=0)
