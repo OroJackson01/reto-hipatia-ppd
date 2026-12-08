@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+practice/outputs/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.vscode/
+.venv/
+venv/
+
+
+data/
