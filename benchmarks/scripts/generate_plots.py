@@ -272,10 +272,13 @@ def plot_04_boxplots(raw_rows: list[dict], out_dir: Path) -> None:
     return
 
   n_sizes = len(sizes)
-  fig, axes = plt.subplots(1, n_sizes, figsize=(4.5 * max(1, n_sizes), 5), squeeze=False)
+  ncols = 2 if n_sizes > 1 else 1
+  nrows = (n_sizes + 1) // 2
+  fig, axes = plt.subplots(nrows, ncols, figsize=(6.8 * ncols, 4.8 * nrows), squeeze=False)
+  axes_flat = axes.flatten()
 
   for idx, sz in enumerate(sizes):
-    ax = axes[0, idx]
+    ax = axes_flat[idx]
     sz_rows = [r for r in rows if r["problem_size"] == sz]
 
     configs = []
@@ -308,14 +311,19 @@ def plot_04_boxplots(raw_rows: list[dict], out_dir: Path) -> None:
       ax.boxplot(data, tick_labels=labels, patch_artist=True)
       if any(v > 0 for vals in data for v in vals):
         ax.set_yscale("log")
-      ax.tick_params(axis="x", rotation=35)
-    ax.set_title(f"Tamaño: {sz}")
-    ax.set_ylabel("Tiempo total [s] (log)" if idx == 0 else "")
+      ax.tick_params(axis="x", rotation=30, labelsize=9.5)
+      ax.tick_params(axis="y", labelsize=9.5)
+    ax.set_title(f"Tamaño: {sz}", fontsize=12, fontweight="bold")
+    if idx % ncols == 0:
+      ax.set_ylabel("Tiempo total [s] (log)", fontsize=10.5)
     ax.grid(True, axis="y", linestyle="--", alpha=0.4)
 
-  fig.suptitle(f"Dispersión entre Repeticiones ({sky})", fontsize=12)
-  fig.tight_layout()
-  fig.savefig(out_dir / "04_boxplots_dispersion.png", dpi=300)
+  for idx in range(n_sizes, len(axes_flat)):
+    axes_flat[idx].set_visible(False)
+
+  fig.suptitle(f"Dispersión entre repeticiones ({sky})", fontsize=14, fontweight="bold")
+  fig.tight_layout(rect=[0, 0, 1, 0.96])
+  fig.savefig(out_dir / "04_boxplots_dispersion.png", dpi=200)
   plt.close(fig)
 
 
@@ -451,8 +459,10 @@ def plot_07_phase_breakdown(summary_rows: list[dict], out_dir: Path) -> None:
   ]
   parts = [("t_view_mean", "view", "#4e79a7"), ("t_rad_mean", "rad", "#f28e2b"), ("t_thermal_mean", "thermal", "#e15759")]
   for sky in _ordered_skies(summary_rows):
-    fig, axes = plt.subplots(1, 4, figsize=(20, 5.5))
-    for ax, size in zip(axes, SIZE_ORDER):
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    axes_flat = axes.flatten()
+    for sub_idx, (ax, size) in enumerate(zip(axes_flat, SIZE_ORDER)):
+      max_y = 0.0
       for j, (lab, impl, rk, th) in enumerate(configs):
         r = idx.get((impl, sky, size, rk, th))
         if not r:
@@ -460,19 +470,25 @@ def plot_07_phase_breakdown(summary_rows: list[dict], out_dir: Path) -> None:
         bottom = 0.0
         for key, name, col in parts:
           v = float(r[key])
-          ax.bar(j, v, 0.7, bottom=bottom, color=col, label=name if (size == "base" and j == 0) else None)
+          ax.bar(j, v, 0.65, bottom=bottom, color=col, label=name if (size == "base" and j == 0) else None)
           bottom += v
-        ax.text(j, bottom, f"{float(r['t_total_mean']):.1f}s", ha="center", va="bottom", fontsize=7.5)
+        tot = float(r["t_total_mean"])
+        max_y = max(max_y, bottom, tot)
+        ax.text(j, bottom + max_y * 0.015, f"{tot:.1f}s", ha="center", va="bottom", fontsize=9.5, fontweight="bold")
+      if max_y > 0:
+        ax.set_ylim(0, max_y * 1.15)
       ax.set_xticks(range(len(configs)))
-      ax.set_xticklabels([c[0] for c in configs], fontsize=7.5)
-      ax.set_title(f"Tamaño: {size}")
+      ax.set_xticklabels([c[0] for c in configs], fontsize=9.5)
+      ax.tick_params(axis="y", labelsize=9.5)
+      ax.set_title(f"Tamaño: {size}", fontsize=12, fontweight="bold")
       ax.grid(True, axis="y", linestyle="--", alpha=0.4)
+      if sub_idx % 2 == 0:
+        ax.set_ylabel("Tiempo medio [s]", fontsize=10.5)
       if size == "base":
-        ax.set_ylabel("Tiempo medio [s]")
-        ax.legend()
-    fig.suptitle(f"Desglose de tiempos por fase ($T_{{view}} + T_{{rad}} + T_{{thermal}}$) - cielo {SKY_ES.get(sky, sky)}")
-    fig.tight_layout()
-    fig.savefig(out_dir / f"07_desglose_fases_{sky}.png", dpi=300)
+        ax.legend(fontsize=10, loc="upper left")
+    fig.suptitle(f"Desglose de tiempos por fase ($T_{{view}} + T_{{rad}} + T_{{thermal}}$) — cielo {SKY_ES.get(sky, sky)}", fontsize=14, fontweight="bold")
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
+    fig.savefig(out_dir / f"07_desglose_fases_{sky}.png", dpi=200)
     plt.close(fig)
 
 
