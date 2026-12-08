@@ -168,10 +168,7 @@ int run_reflected_irradiance_c(
     const int local_N = part.cnt[(size_t)rank];
     const size_t local_Nz = (size_t)local_N;
 
-    // El Allgatherv usa contadores int: comprobación uniforme en todos los rangos.
-    if (use_mpi && (Nz * Tz > (size_t)INT_MAX)) {
-        return -3;
-    }
+
 
     // 1. Construir matriz A = I - diag(rho) * VF en double (cada rango la necesita completa)
     std::vector<double> A(Nz * Nz);
@@ -242,10 +239,19 @@ int run_reflected_irradiance_c(
         return 0;
     }
 
-    // Bloque local a cero (horas nocturnas incluidas); las diurnas se sobrescriben al final.
-    // Con world_size == 1 el bloque local es toda la matriz.
-    std::fill(reflected_irradiance + (size_t)i_start * Tz,
-              reflected_irradiance + ((size_t)i_start + local_Nz) * Tz, 0.0f);
+    // El Allgatherv usa contadores int: comprobación uniforme (T_day idéntico en todos los rangos).
+    if (use_mpi && (Nz * T_day > (size_t)INT_MAX)) {
+        return -3;
+    }
+
+    // Solo horas diurnas viajan por red: buffer empaquetado N x T_day (~50 % de N x T).
+    // Con un único rango se escribe directamente en la salida (bloque local a cero primero).
+    std::vector<float> packed;
+    if (use_mpi) {
+        packed.resize(Nz * T_day);
+    } else {
+        std::fill(reflected_irradiance, reflected_irradiance + Nz * Tz, 0.0f);
+    }
 
     std::vector<double> rhs_day(Nz * T_day);
 #pragma omp parallel for schedule(static) if(N >= 256)
@@ -296,22 +302,32 @@ int run_reflected_irradiance_c(
                 }
             }
 
-            // Volcado a las columnas activas (las nocturnas ya están a 0.0f): único cast a float.
-            // Cada fila es exclusiva de un hilo -> sin carreras.
-            float* dst = &reflected_irradiance[((size_t)i_start + (size_t)il) * Tz];
-            for (size_t td = 0; td < T_day; ++td) {
-                dst[day_idx[td]] = (float)o[td];
+            // Único cast a float. Cada fila es exclusiva de un hilo -> sin carreras.
+            const size_t gi = (size_t)i_start + (size_t)il;
+            if (use_mpi) {
+                float* dst = &packed[gi * T_day];
+                for (size_t td = 0; td < T_day; ++td) dst[td] = (float)o[td];
+            } else {
+                float* dst = &reflected_irradiance[gi * Tz];
+                for (size_t td = 0; td < T_day; ++td) dst[day_idx[td]] = (float)o[td];
             }
         }
     }
 
-    // 6. Un único Allgatherv final: todos los rangos obtienen la matriz N x T completa.
+    // 6. Un único Allgatherv final (solo columnas diurnas) y desempaquetado local con ceros nocturnos.
     if (use_mpi) {
         std::vector<int> counts, displs;
-        make_gather_layout(part, Tz, counts, displs);
+        make_gather_layout(part, T_day, counts, displs);
         MPI_Allgatherv(MPI_IN_PLACE, counts[(size_t)rank], MPI_FLOAT,
-                       reflected_irradiance, counts.data(), displs.data(),
+                       packed.data(), counts.data(), displs.data(),
                        MPI_FLOAT, MPI_COMM_WORLD);
+#pragma omp parallel for schedule(static)
+        for (int i = 0; i < N; ++i) {
+            float* __restrict dst = &reflected_irradiance[(size_t)i * Tz];
+            const float* __restrict src = &packed[(size_t)i * T_day];
+            std::fill(dst, dst + Tz, 0.0f);
+            for (size_t td = 0; td < T_day; ++td) dst[day_idx[td]] = src[td];
+        }
     }
 
     return 0;
@@ -344,12 +360,8 @@ int run_diffuse_isotropic_c(
     const int i_start = part.start[(size_t)rank];
     const int local_N = part.cnt[(size_t)rank];
 
-    if (use_mpi && ((size_t)N * (size_t)T > (size_t)INT_MAX)) {
-        return -3;
-    }
-
-    std::vector<double> vf_sky_occ((size_t)local_N, 0.0);
-    std::vector<double> vf_sky_unocc((size_t)local_N, 0.0);
+    // Pares (vf_occ, vf_unocc) intercalados por celda: solo 2*N doubles viajan por red.
+    std::vector<double> vf_pair((size_t)N * 2, 0.0);
 
     // Factores de visión hacia el cielo de las celdas locales (cada hilo escribe su propia celda)
 #pragma omp parallel for schedule(static)
@@ -379,36 +391,33 @@ int run_diffuse_isotropic_c(
             }
         }
 
-        vf_sky_occ[(size_t)il] = sum_occ;
-        vf_sky_unocc[(size_t)il] = sum_unocc;
+        vf_pair[(size_t)i * 2 + 0] = sum_occ;
+        vf_pair[(size_t)i * 2 + 1] = sum_unocc;
     }
 
-    // Difusión horaria = vf * diffuse_horiz_used (filas locales independientes)
+    // Único Allgatherv (2*N doubles). La matriz N x T es el producto externo vf * d_horiz:
+    // se reconstruye localmente en cada rango (mismas operaciones en double -> mismo resultado).
+    if (use_mpi) {
+        std::vector<int> counts, displs;
+        make_gather_layout(part, 2, counts, displs);
+        MPI_Allgatherv(MPI_IN_PLACE, counts[(size_t)rank], MPI_DOUBLE,
+                       vf_pair.data(), counts.data(), displs.data(),
+                       MPI_DOUBLE, MPI_COMM_WORLD);
+    }
+
+    // Difusión horaria = vf * diffuse_horiz_used para TODAS las celdas (local, sin comunicación)
 #pragma omp parallel for schedule(static)
-    for (int il = 0; il < local_N; ++il) {
-        const size_t i = (size_t)i_start + (size_t)il;
-        double vocc = vf_sky_occ[(size_t)il];
-        double vunocc = vf_sky_unocc[(size_t)il];
-        float* diff_row = &diffuse_irradiance[i * (size_t)T];
-        float* unocc_row = &unoccluded_diffuse[i * (size_t)T];
+    for (int i = 0; i < N; ++i) {
+        const double vocc = vf_pair[(size_t)i * 2 + 0];
+        const double vunocc = vf_pair[(size_t)i * 2 + 1];
+        float* diff_row = &diffuse_irradiance[(size_t)i * (size_t)T];
+        float* unocc_row = &unoccluded_diffuse[(size_t)i * (size_t)T];
 
         for (int t = 0; t < T; ++t) {
-            double d_horiz = (double)diffuse_horiz_used[t];
+            const double d_horiz = (double)diffuse_horiz_used[t];
             diff_row[t] = (float)(vocc * d_horiz);
             unocc_row[t] = (float)(vunocc * d_horiz);
         }
-    }
-
-    // Sincronización: todos los rangos obtienen las matrices N x T completas.
-    if (use_mpi) {
-        std::vector<int> counts, displs;
-        make_gather_layout(part, (size_t)T, counts, displs);
-        MPI_Allgatherv(MPI_IN_PLACE, counts[(size_t)rank], MPI_FLOAT,
-                       diffuse_irradiance, counts.data(), displs.data(),
-                       MPI_FLOAT, MPI_COMM_WORLD);
-        MPI_Allgatherv(MPI_IN_PLACE, counts[(size_t)rank], MPI_FLOAT,
-                       unoccluded_diffuse, counts.data(), displs.data(),
-                       MPI_FLOAT, MPI_COMM_WORLD);
     }
 
     return 0;

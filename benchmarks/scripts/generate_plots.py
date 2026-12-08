@@ -74,23 +74,39 @@ def plot_01_language_gain(summary_rows: list[dict], out_dir: Path) -> None:
       f"MPI ({mpi_best['mpi_ranks']}r×{mpi_best['omp_threads']}h)" if mpi_best else "3_MPI_Cpp"
     )
 
+  gpu_times, gpu_labels = [], []
+  for sz in sizes:
+    gpu_r = [r for r in rows if r["problem_size"] == sz and r["impl"] == "4_GPU_Cpp"]
+    gpu_best = min(gpu_r, key=lambda r: float(r["t_total_median"])) if gpu_r else None
+    gpu_times.append(float(gpu_best["t_total_median"]) if gpu_best else np.nan)
+    gpu_labels.append(f"GPU CUDA+OMP ({gpu_best['omp_threads']}h)" if gpu_best else "4_GPU_Cpp")
+  has_gpu = any(not np.isnan(v) for v in gpu_times)
+
   x = np.arange(len(sizes))
-  fig, ax = plt.subplots(figsize=(9.5 if has_mpi else 9, 5.5))
-
+  n_series = 3 + int(has_mpi) + int(has_gpu)
+  fig, ax = plt.subplots(figsize=(9 + 0.5 * (n_series - 3), 5.5))
+  width = 0.8 / n_series
+  offs = [(i - (n_series - 1) / 2) * width for i in range(n_series)]
+  b1 = ax.bar(x + offs[0], py_times, width, label="0_Secuencial_Python", color="#4e79a7")
+  b2 = ax.bar(x + offs[1], cpp_times, width, label="1_Secuencial_Cpp (-O2)", color="#f28e2b")
+  b3 = ax.bar(x + offs[2], omp_times, width, label=omp_labels[0] if omp_labels else "2_OpenMP_Cpp", color="#59a14f")
+  k = 3
+  b4 = None
   if has_mpi:
-    width = 0.20
-    b1 = ax.bar(x - 1.5 * width, py_times, width, label="0_Secuencial_Python", color="#4e79a7")
-    b2 = ax.bar(x - 0.5 * width, cpp_times, width, label="1_Secuencial_Cpp (-O2)", color="#f28e2b")
-    b3 = ax.bar(x + 0.5 * width, omp_times, width, label=omp_labels[0] if omp_labels else "2_OpenMP_Cpp", color="#59a14f")
-    b4 = ax.bar(x + 1.5 * width, mpi_times, width, label=mpi_labels[0] if mpi_labels else "3_MPI_Cpp", color="#76b7b2")
-  else:
-    width = 0.25
-    b1 = ax.bar(x - width, py_times, width, label="0_Secuencial_Python", color="#4e79a7")
-    b2 = ax.bar(x, cpp_times, width, label="1_Secuencial_Cpp (-O2)", color="#f28e2b")
-    b3 = ax.bar(x + width, omp_times, width, label=omp_labels[0] if omp_labels else "2_OpenMP_Cpp", color="#59a14f")
-    b4 = None
+    b4 = ax.bar(x + offs[k], mpi_times, width, label=mpi_labels[0] if mpi_labels else "3_MPI_Cpp", color="#76b7b2")
+    k += 1
+  if has_gpu:
+    b5 = ax.bar(x + offs[k], gpu_times, width, label=gpu_labels[0], color="#b07aa1")
+    for i in range(len(sizes)):
+      if not np.isnan(py_times[i]) and not np.isnan(gpu_times[i]) and gpu_times[i] > 0:
+        ax.annotate(
+          f"{py_times[i] / gpu_times[i]:.1f}x",
+          xy=(b5[i].get_x() + b5[i].get_width() / 2, gpu_times[i]),
+          xytext=(0, 4), textcoords="offset points",
+          ha="center", va="bottom", fontsize=8, fontweight="bold", color="#7a4a70",
+        )
 
-  if _has_positive(py_times + cpp_times + omp_times + mpi_times):
+  if _has_positive(py_times + cpp_times + omp_times + mpi_times + gpu_times):
     ax.set_yscale("log")
   ax.set_xticks(x)
   ax.set_xticklabels(sizes)
@@ -263,7 +279,7 @@ def plot_04_boxplots(raw_rows: list[dict], out_dir: Path) -> None:
     sz_rows = [r for r in rows if r["problem_size"] == sz]
 
     configs = []
-    for impl in ("0_Secuencial_Python", "1_Secuencial_Cpp", "2_OpenMP_Cpp", "3_MPI_Cpp"):
+    for impl in ("0_Secuencial_Python", "1_Secuencial_Cpp", "2_OpenMP_Cpp", "3_MPI_Cpp", "4_GPU_Cpp"):
       impl_rows = [r for r in sz_rows if r["impl"] == impl]
       if not impl_rows:
         continue
@@ -280,6 +296,8 @@ def plot_04_boxplots(raw_rows: list[dict], out_dir: Path) -> None:
           short = "C++ 1h"
         elif impl.startswith("2_"):
           short = f"OMP {th}h"
+        elif impl.startswith("4_"):
+          short = f"GPU {th}h"
         else:
           short = f"MPI {rk}r×{th}h"
         configs.append((short, vals))
@@ -360,6 +378,46 @@ def plot_05_model_breakdown(summary_rows: list[dict], out_dir: Path) -> None:
   plt.close(fig)
 
 
+def plot_06_gpu_vs_cpu(summary_rows: list[dict], out_dir: Path) -> None:
+  """06: OpenMP (max. hilos) vs GPU, desglose View/Rad/Thermal por tamaño y cielo."""
+  if not any(r["impl"] == "4_GPU_Cpp" for r in summary_rows):
+    return
+  sizes = _ordered_sizes(summary_rows)
+  skies = _ordered_skies(summary_rows)
+  fig, axes = plt.subplots(1, len(skies), figsize=(7 * len(skies), 5.5), squeeze=False)
+  parts = [("t_view_mean", "View", "#4e79a7"), ("t_rad_mean", "Rad", "#f28e2b"), ("t_thermal_mean", "Thermal", "#e15759")]
+  for ax, sky in zip(axes[0], skies):
+    xt, xl, base_x = [], [], 0.0
+    for sz in sizes:
+      cell = [r for r in summary_rows if r["problem_size"] == sz and r["sky_model"] == sky]
+      omp = [r for r in cell if r["impl"] == "2_OpenMP_Cpp"]
+      gpu = [r for r in cell if r["impl"] == "4_GPU_Cpp"]
+      if not omp or not gpu:
+        continue
+      pair = [(f"OMP {max(int(r['omp_threads']) for r in omp)}h", max(omp, key=lambda r: int(r["omp_threads"]))),
+              ("GPU", gpu[0])]
+      for j, (tag, r) in enumerate(pair):
+        xpos = base_x + j * 0.45
+        bottom = 0.0
+        for key, lab, col in parts:
+          v = float(r[key])
+          ax.bar(xpos, v, 0.4, bottom=bottom, color=col, label=lab if (base_x == 0 and j == 0) else None)
+          bottom += v
+        ax.text(xpos, bottom, f"{bottom:.1f}s", ha="center", va="bottom", fontsize=8)
+        xt.append(xpos)
+        xl.append(f"{tag}\n{sz}" if j == 0 else f"{tag}")
+      base_x += 1.3
+    ax.set_xticks(xt)
+    ax.set_xticklabels(xl, fontsize=8)
+    ax.set_ylabel("Tiempo medio [s]")
+    ax.set_title(f"OpenMP vs GPU (RTX 5060) - {sky}")
+    ax.grid(True, axis="y", linestyle="--", alpha=0.4)
+    ax.legend()
+  fig.tight_layout()
+  fig.savefig(out_dir / "06_gpu_vs_openmp.png", dpi=300)
+  plt.close(fig)
+
+
 def main() -> int:
   parser = argparse.ArgumentParser(description="Genera gráficas PNG (300 DPI) del Bloque 5")
   parser.add_argument("--results-dir", type=Path, default=REPO_ROOT / "benchmarks" / "results")
@@ -375,8 +433,9 @@ def main() -> int:
   plot_03_gustafson(summary_rows, args.plots_dir)
   plot_04_boxplots(raw_rows, args.plots_dir)
   plot_05_model_breakdown(summary_rows, args.plots_dir)
+  plot_06_gpu_vs_cpu(summary_rows, args.plots_dir)
 
-  print(f"5 gráficas generadas correctamente en: {args.plots_dir}")
+  print(f"6 gráficas generadas correctamente en: {args.plots_dir}")
   return 0
 
 
