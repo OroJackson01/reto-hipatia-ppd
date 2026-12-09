@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(hipatia_native LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(OpenMP)
@@ -19,12 +19,14 @@ if (WIN32)
 endif()
 
 set(SOURCES
+    src/view_kernel.cpp
     src/thermal_kernel.cpp
     src/rad_kernel.cpp
     src/hipatia_lib.cpp
 )
 
 add_library(hipatia_native SHARED ${SOURCES})
+target_compile_definitions(hipatia_native PRIVATE HIPATIA_BUILD_DLL)
 
 # DIRECTIVA OBLIGATORIA DEL PROFESOR:
 # No utilizar flags agresivas (-O3, -march=native, -ffast-math).

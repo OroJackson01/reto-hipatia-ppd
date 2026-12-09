@@ -62,16 +62,37 @@ HIPATIA_EXPORT int hipatia_diffuse_isotropic_run(
     return run_diffuse_isotropic_c(N, P, T, cell_normals, patch_dirs, tau_matrix, omega_vec, sky_mask, diffuse_horiz_used, diffuse_irradiance, unoccluded_diffuse);
 }
 
-//Conforme a hipatia
+HIPATIA_EXPORT int hipatia_diffuse_anisotropic_run(
+    int32_t N,
+    int32_t P,
+    int32_t T,
+    const float* cell_normals_enu,
+    const double* patch_az_rad,
+    const double* patch_elev_rad,
+    const double* patch_area_fraction,
+    const float* tau_matrix,
+    const float* diffuse_horiz,
+    const float* direct_horiz,
+    const float* solar_az_deg,
+    const float* solar_elev_deg,
+    double min_solar_elevation,
+    float* diffuse_irradiance,
+    float* unoccluded_diffuse
+) {
+    int rank = 0, world_size = 1;
+    hipatia_mpi::ensure_initialized(rank, world_size);
+    return run_diffuse_anisotropic_c(
+        N, P, T,
+        cell_normals_enu, patch_az_rad, patch_elev_rad, patch_area_fraction,
+        tau_matrix, diffuse_horiz, direct_horiz, solar_az_deg, solar_elev_deg,
+        min_solar_elevation, diffuse_irradiance, unoccluded_diffuse
+    );
+}
+
 HIPATIA_EXPORT int hipatia_mpi_finalize(void) {
     int i = 0, f = 0;
-    MPI_Initialized(&i); MPI_Finalized(&f);
+    MPI_Initialized(&i);
+    MPI_Finalized(&f);
     if (i && !f) MPI_Finalize();
     return 0;
 }
-
-
-//Sustituido por version optimizada
-//HIPATIA_EXPORT void hipatia_mpi_finalize() {
-//    hipatia_mpi::finalize_at_exit();
-//}

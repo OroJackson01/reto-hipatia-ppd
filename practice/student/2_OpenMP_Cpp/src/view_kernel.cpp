@@ -1,5 +1,6 @@
 #include "view_kernel.h"
 #include <algorithm>
+#include <cstddef>
 #include <vector>
 
 #ifndef _OPENMP
@@ -140,9 +141,9 @@ int run_view_ray_tracing_c(
                                 const double vz = in->tri_edge_v[idx * 3 + 2];
                                 const double wu = wx * ux + wy * uy + wz * uz;
                                 const double wv = wx * vx + wy * vy + wz * vz;
-                                const double inv_d = 1.0 / in->tri_denominator[idx];
-                                const double r = (in->tri_vv[idx] * wu - in->tri_uv[idx] * wv) * inv_d;
-                                const double s = (in->tri_uu[idx] * wv - in->tri_uv[idx] * wu) * inv_d;
+                                const double denom = in->tri_denominator[idx];
+                                const double r = (in->tri_vv[idx] * wu - in->tri_uv[idx] * wv) / denom;
+                                const double s = (in->tri_uu[idx] * wv - in->tri_uv[idx] * wu) / denom;
                                 if (r >= -tri_tol && s >= -tri_tol && (r + s) <= 1.0 + tri_tol) {
                                     hit = true;
                                     break;
@@ -171,7 +172,8 @@ int run_view_ray_tracing_c(
             int32_t prev_s = -1;
             int32_t best_obs = -1;
             double best_t = 0.0;
-            for (const RayHit& ht : hits) {
+            for (size_t hi = 0; hi < hits.size(); ++hi) {
+                const RayHit& ht = hits[hi];
                 if (ht.patch == prev_p && ht.surf == prev_s) continue;
                 tau[ht.patch] *= in->cell_tau[ht.obs];
                 if (!has_contact) {
@@ -205,11 +207,13 @@ int run_view_factors_c(
     const int32_t* vf_targets,
     float* out_view_factors
 ) {
-    if (!a_all || !patch_area_fraction || !cell_normals || !vf_targets || !out_view_factors) {
+    if (!a_all || !patch_area_fraction || !cell_normals || !vf_targets || !out_view_factors || n_cells <= 0) {
         return -1;
     }
     const int32_t cols = n_cells + 2;
 
+    // Cálculo de contribuciones en double (FP64), reducción Sky/Sink en double (np.sum)
+    // y acumulación celda-celda por fila independiente idéntica a np.add.at de 0_Secuencial_Python.
 #pragma omp parallel for schedule(static)
     for (int32_t i = 0; i < n_cells; ++i) {
         const double nx = cell_normals[(size_t)i * 3 + 0];
@@ -217,6 +221,7 @@ int run_view_factors_c(
         const double nz = cell_normals[(size_t)i * 3 + 2];
         const int32_t* __restrict tgt_row = vf_targets + (size_t)i * n_patches;
         float* __restrict vf_row = out_view_factors + (size_t)i * cols;
+        std::fill(vf_row, vf_row + cols, 0.0f);
         double sum_sink = 0.0;
         double sum_sky = 0.0;
 
@@ -232,14 +237,14 @@ int run_view_factors_c(
                     sum_sink += contrib;
                 } else if (tgt == n_cells + 1) {
                     sum_sky += contrib;
-                } else {
-                    vf_row[tgt] += (float)contrib;
+                } else if (tgt < n_cells) {
+                    vf_row[tgt] += static_cast<float>(contrib);
                 }
             }
         }
 
-        vf_row[n_cells] = (float)sum_sink;
-        vf_row[n_cells + 1] = (float)sum_sky;
+        vf_row[n_cells] = static_cast<float>(sum_sink);
+        vf_row[n_cells + 1] = static_cast<float>(sum_sky);
     }
 
     return 0;

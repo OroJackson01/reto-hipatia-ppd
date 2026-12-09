@@ -1,12 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 project(hipatia_native LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 set(SOURCES
+    src/view_kernel.cpp
     src/thermal_kernel.cpp
     src/rad_kernel.cpp
     src/hipatia_lib.cpp

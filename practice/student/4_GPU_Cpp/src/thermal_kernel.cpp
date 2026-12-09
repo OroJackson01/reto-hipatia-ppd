@@ -89,40 +89,40 @@ static bool invert_matrix_gauss_jordan(int n, const double* A, double* inv, int 
         for (int col = 0; col < n; ++col) {
 #pragma omp single
             {
-                int pivot_row = col;
-                double max_val = std::fabs(aug[(size_t)col * w + col]);
-                for (int r = col + 1; r < n; ++r) {
-                    double val = std::fabs(aug[(size_t)r * w + col]);
-                    if (val > max_val) {
-                        max_val = val;
-                        pivot_row = r;
-                    }
-                }
-
-                if (max_val < 1e-15) {
-                    singular = true;
-                } else {
-                    if (pivot_row != col) {
-                        for (int k = 0; k < w_i; ++k) {
-                            std::swap(aug[(size_t)col * w + k], aug[(size_t)pivot_row * w + k]);
+                if (!singular) {
+                    int pivot_row = col;
+                    double max_val = std::fabs(aug[(size_t)col * w + col]);
+                    for (int r = col + 1; r < n; ++r) {
+                        double val = std::fabs(aug[(size_t)r * w + col]);
+                        if (val > max_val) {
+                            max_val = val;
+                            pivot_row = r;
                         }
                     }
 
-                    double* row_p = &aug[(size_t)col * w];
-                    const double inv_pivot = 1.0 / row_p[col];
-                    for (int k = col; k < w_i; ++k) {
-                        row_p[k] *= inv_pivot;
+                    if (max_val < 1e-15) {
+                        singular = true;
+                    } else {
+                        if (pivot_row != col) {
+                            for (int k = 0; k < w_i; ++k) {
+                                std::swap(aug[(size_t)col * w + k], aug[(size_t)pivot_row * w + k]);
+                            }
+                        }
+
+                        double* row_p = &aug[(size_t)col * w];
+                        const double inv_pivot = 1.0 / row_p[col];
+                        for (int k = col; k < w_i; ++k) {
+                            row_p[k] *= inv_pivot;
+                        }
                     }
                 }
             }
-
-            if (singular) break;
 
             const double* row_c = &aug[(size_t)col * w];
 
 #pragma omp for schedule(static)
             for (int r = 0; r < n; ++r) {
-                if (r == col) continue;
+                if (singular || r == col) continue;
                 double* __restrict row_r = &aug[(size_t)r * w];
                 const double factor = row_r[col];
                 if (std::fabs(factor) > 1e-18) {

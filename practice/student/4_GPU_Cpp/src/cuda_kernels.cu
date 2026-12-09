@@ -8,12 +8,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#if !defined(_OPENMP) && !defined(_MSC_VER)
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#endif
 
 namespace {
 
-std::mutex g_stats_mtx;
 HipatiaGpuStats g_stats = {1, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
 char g_device_name[256] = "CUDA Device (uninitialized)";
 int g_device_checked = -1; // -1 = no comprobado, 0 = no disponible, 1 = disponible
@@ -91,34 +97,13 @@ struct CudaTimer {
     }
 };
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 600)
-__device__ inline double atomic_add_double(double* address, double val) {
-    unsigned long long int* addr_as_ull = reinterpret_cast<unsigned long long int*>(address);
-    unsigned long long int old = *addr_as_ull, assumed;
-    do {
-        assumed = old;
-        old = atomicCAS(
-            addr_as_ull,
-            assumed,
-            __double_as_longlong(val + __longlong_as_double(assumed))
-        );
-    } while (assumed != old);
-    return __longlong_as_double(old);
-}
-#else
-__device__ inline double atomic_add_double(double* address, double val) {
-    return atomicAdd(address, val);
-}
-#endif
-
 // =============================================================================
 // Kernels CUDA auxiliares, GEMM row-major FP64 en shared memory y scatter diurno
 // =============================================================================
 __global__ void cast_vf_float_to_double_kernel(size_t n, const float* __restrict src, double* __restrict dst) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < n) {
-        const double v = static_cast<double>(src[idx]);
-        dst[idx] = (fabs(v) > 1e-12) ? v : 0.0;
+        dst[idx] = static_cast<double>(src[idx]);
     }
 }
 
@@ -129,7 +114,6 @@ __global__ void cast_double_to_float_kernel(size_t n, const double* __restrict s
     }
 }
 
-// Comprueba si un buffer double contiene al menos un valor distinto de cero (detección de fallo silencioso)
 __global__ void check_any_nonzero_double_kernel(size_t n, const double* __restrict data, int32_t* __restrict out_flag) {
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
@@ -141,7 +125,6 @@ __global__ void check_any_nonzero_double_kernel(size_t n, const double* __restri
     }
 }
 
-// Vuelca out_day[N x T_day] (double, row-major) sobre reflected_out[N x T] (float, row-major, ya a 0.0f)
 __global__ void scatter_day_fp64_to_fp32_kernel(
     int32_t N,
     int32_t T,
@@ -156,6 +139,52 @@ __global__ void scatter_day_fp64_to_fp32_kernel(
         const int32_t t = day_idx[td];
         reflected_out[static_cast<size_t>(i) * static_cast<size_t>(T) + static_cast<size_t>(t)] =
             static_cast<float>(out_day[static_cast<size_t>(i) * static_cast<size_t>(T_day) + static_cast<size_t>(td)]);
+    }
+}
+
+__global__ void build_aniso_weights_fp64_kernel(
+    int32_t N,
+    int32_t P,
+    int32_t use_tau,
+    const double* __restrict cell_normals,
+    const double* __restrict patch_dirs,
+    const double* __restrict omega_vec,
+    const uint8_t* __restrict sky_mask,
+    const float* __restrict tau_matrix,
+    double* __restrict weights_out
+) {
+    const int32_t p = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t i = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i < N && p < P) {
+        const double dot = cell_normals[static_cast<size_t>(i) * 3 + 0] * patch_dirs[static_cast<size_t>(p) * 3 + 0]
+                         + cell_normals[static_cast<size_t>(i) * 3 + 1] * patch_dirs[static_cast<size_t>(p) * 3 + 1]
+                         + cell_normals[static_cast<size_t>(i) * 3 + 2] * patch_dirs[static_cast<size_t>(p) * 3 + 2];
+        const double cos_pos = (dot > 0.0) ? dot : 0.0;
+        const size_t idx = static_cast<size_t>(i) * static_cast<size_t>(P) + static_cast<size_t>(p);
+        if (use_tau != 0) {
+            weights_out[idx] = cos_pos * static_cast<double>(tau_matrix[idx]) * omega_vec[p];
+        } else {
+            weights_out[idx] = (sky_mask[p] != 0) ? (cos_pos * omega_vec[p]) : 0.0;
+        }
+    }
+}
+
+__global__ void scatter_aniso_fp64_to_fp32_kernel(
+    int32_t N,
+    int32_t T,
+    int32_t T_act,
+    const double* __restrict sum_mat,
+    const double* __restrict K_vec,
+    const int32_t* __restrict active_t,
+    float* __restrict out_mat
+) {
+    const int32_t td = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int32_t i = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
+    if (i < N && td < T_act) {
+        const double v = sum_mat[static_cast<size_t>(i) * static_cast<size_t>(T_act) + static_cast<size_t>(td)] * K_vec[td];
+        const int32_t t = active_t[td];
+        out_mat[static_cast<size_t>(i) * static_cast<size_t>(T) + static_cast<size_t>(t)] =
+            static_cast<float>((v > 0.0) ? v : 0.0);
     }
 }
 
@@ -218,23 +247,6 @@ bool device_buffer_has_nonzero(size_t n, const double* d_buf) {
     return h_flag != 0;
 }
 
-/**
- * Producto matricial en precisión doble (FP64) con almacenamiento estrictamente ROW-MAJOR:
- *   C_row[M_rows x N_cols] = A_row[M_rows x K_dim] * B_row[K_dim x N_cols]
- *
- * Equivalencia exacta con cuBLAS (COLUMN-MAJOR) sin transponer buffers en memoria:
- *   - Un buffer row-major X[R x S] (stride de fila = S) tiene exactamente la misma disposición en
- *     memoria que X^T[S x R] en column-major con leading dimension ld = S.
- *   - Como C = A * B  <=>  C^T = B^T * A^T, llamamos a cublasDgemm con:
- *       transa = CUBLAS_OP_N, transb = CUBLAS_OP_N
- *       m = N_cols, n = M_rows, k = K_dim
- *       matriz izquierda  = d_B (dimensiones m x k = N_cols x K_dim, lda = N_cols)
- *       matriz derecha    = d_A (dimensiones k x n = K_dim x M_rows, ldb = K_dim)
- *       matriz resultado  = d_C (dimensiones m x n = N_cols x M_rows, ldc = N_cols)
- *
- * Si cuBLAS falla (p. ej. falta cublasLt DLL o imagen cubin para la arquitectura GPU) o deja la
- * salida vacía ante entradas no nulas, ejecuta automáticamente `dgemm_rowmajor_tiled_kernel`.
- */
 bool run_rowmajor_dgemm_fp64(
     cublasHandle_t cublas,
     bool allow_cublas,
@@ -247,7 +259,7 @@ bool run_rowmajor_dgemm_fp64(
     bool expect_nonzero
 ) {
     const size_t out_elems = static_cast<size_t>(M_rows) * static_cast<size_t>(N_cols);
-    cudaGetLastError(); // limpiar cualquier error no-sticky previo
+    cudaGetLastError();
 
     if (allow_cublas && cublas != nullptr) {
         const double alpha = 1.0;
@@ -256,14 +268,14 @@ bool run_rowmajor_dgemm_fp64(
             cublas,
             CUBLAS_OP_N,
             CUBLAS_OP_N,
-            N_cols,     // m (filas de B^T y C^T en col-major)
-            M_rows,     // n (columnas de A^T y C^T en col-major)
-            K_dim,      // k (dimensión interna común)
+            N_cols,
+            M_rows,
+            K_dim,
             &alpha,
-            d_B, N_cols, // lda = N_cols
-            d_A, K_dim,  // ldb = K_dim
+            d_B, N_cols,
+            d_A, K_dim,
             &beta,
-            d_C, N_cols  // ldc = N_cols
+            d_C, N_cols
         );
         const cudaError_t err_launch = cudaGetLastError();
         const cudaError_t err_sync = cudaDeviceSynchronize();
@@ -281,7 +293,7 @@ bool run_rowmajor_dgemm_fp64(
                 static_cast<int>(st), static_cast<int>(err_launch), static_cast<int>(err_sync)
             );
         }
-        cudaGetLastError(); // limpiar error antes de lanzar el kernel propio
+        cudaGetLastError();
     }
 
     dim3 block(TILE_DIM, TILE_DIM);
@@ -381,7 +393,9 @@ __global__ void diffuse_isotropic_hourly_kernel(
 }
 
 // =============================================================================
-// Kernel CUDA 1: Factores de visión + reducción Sky/Sink en precisión doble (FP64)
+// Kernel CUDA 1: Factores de visión por fila (1 hilo = 1 celda origen):
+// contribuciones y reducción Sky/Sink en precisión doble (FP64) y orden determinista p = 0..P-1
+// idéntico bit a bit a calculate_view_factors.py (sin carreras ni atomicAdd).
 // =============================================================================
 __global__ void view_factors_fp64_kernel(
     int32_t n_cells,
@@ -390,28 +404,23 @@ __global__ void view_factors_fp64_kernel(
     const double* __restrict patch_area_fraction,
     const double* __restrict cell_normals,
     const int32_t* __restrict vf_targets,
-    double* __restrict vf_accum_fp64
+    float* __restrict out_view_factors
 ) {
-    __shared__ double s_sink[256];
-    __shared__ double s_sky[256];
-
-    const int32_t i = static_cast<int32_t>(blockIdx.x);
+    const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n_cells) return;
 
-    const int tid = static_cast<int>(threadIdx.x);
     const int32_t cols = n_cells + 2;
-
     const double nx = cell_normals[static_cast<size_t>(i) * 3 + 0];
     const double ny = cell_normals[static_cast<size_t>(i) * 3 + 1];
     const double nz = cell_normals[static_cast<size_t>(i) * 3 + 2];
 
     const int32_t* __restrict tgt_row = vf_targets + static_cast<size_t>(i) * n_patches;
-    double* __restrict row_out = vf_accum_fp64 + static_cast<size_t>(i) * cols;
+    float* __restrict row_out = out_view_factors + static_cast<size_t>(i) * cols;
 
-    double local_sink = 0.0;
-    double local_sky = 0.0;
+    double sum_sink = 0.0;
+    double sum_sky = 0.0;
 
-    for (int32_t p = tid; p < n_patches; p += static_cast<int32_t>(blockDim.x)) {
+    for (int32_t p = 0; p < n_patches; ++p) {
         const int32_t tgt = tgt_row[p];
         if (tgt < 0) continue;
 
@@ -421,31 +430,17 @@ __global__ void view_factors_fp64_kernel(
         if (dot > 0.0) {
             const double contrib = 4.0 * patch_area_fraction[p] * dot;
             if (tgt == n_cells) {
-                local_sink += contrib;
+                sum_sink += contrib;
             } else if (tgt == n_cells + 1) {
-                local_sky += contrib;
+                sum_sky += contrib;
             } else if (tgt < n_cells) {
-                atomic_add_double(&row_out[tgt], contrib);
+                row_out[tgt] += static_cast<float>(contrib);
             }
         }
     }
 
-    s_sink[tid] = local_sink;
-    s_sky[tid] = local_sky;
-    __syncthreads();
-
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            s_sink[tid] += s_sink[tid + stride];
-            s_sky[tid] += s_sky[tid + stride];
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        row_out[n_cells] = s_sink[0];
-        row_out[n_cells + 1] = s_sky[0];
-    }
+    row_out[n_cells] = static_cast<float>(sum_sink);
+    row_out[n_cells + 1] = static_cast<float>(sum_sky);
 }
 
 // =============================================================================
@@ -589,9 +584,9 @@ __global__ void view_ray_tracing_kernel(
                 const double vz = tri_edge_v[idx * 3 + 2];
                 const double wu = wx * ux + wy * uy + wz * uz;
                 const double wv = wx * vx + wy * vy + wz * vz;
-                const double inv_d = 1.0 / tri_denominator[idx];
-                const double r = (tri_vv[idx] * wu - tri_uv[idx] * wv) * inv_d;
-                const double s = (tri_uu[idx] * wv - tri_uv[idx] * wu) * inv_d;
+                const double denom = tri_denominator[idx];
+                const double r = (tri_vv[idx] * wu - tri_uv[idx] * wv) / denom;
+                const double s = (tri_uu[idx] * wv - tri_uv[idx] * wu) / denom;
                 if (r >= -tri_tol && s >= -tri_tol && (r + s) <= 1.0 + tri_tol) {
                     hit = true;
                     break;
@@ -618,10 +613,28 @@ __global__ void view_ray_tracing_kernel(
     }
 }
 
+void record_rad_stats(double h2d_ms, double kern_ms, double d2h_ms) {
+#pragma omp critical(hipatia_gpu_stats)
+    {
+        g_stats.rad_h2d_ms += h2d_ms;
+        g_stats.rad_kernel_ms += kern_ms;
+        g_stats.rad_d2h_ms += d2h_ms;
+    }
+}
+
+void record_view_stats(double h2d_ms, double kern_ms, double d2h_ms) {
+#pragma omp critical(hipatia_gpu_stats)
+    {
+        g_stats.view_h2d_ms += h2d_ms;
+        g_stats.view_kernel_ms += kern_ms;
+        g_stats.view_d2h_ms += d2h_ms;
+    }
+}
+
 } // namespace
 
 // =============================================================================
-// API pública de gestión de GPU y telemetría
+// API pública de gestión de GPU y telemetría (sincronizada con OpenMP)
 // =============================================================================
 bool gpu_is_available() {
     const char* disable = std::getenv("HIPATIA_GPU_DISABLE");
@@ -629,52 +642,58 @@ bool gpu_is_available() {
         return false;
     }
 
-    std::lock_guard<std::mutex> lk(g_stats_mtx);
-    if (g_device_checked >= 0) {
-        return g_device_checked == 1;
+    int checked = -1;
+#pragma omp critical(hipatia_gpu_stats)
+    {
+        if (g_device_checked < 0) {
+            int count = 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+                g_device_checked = 0;
+                g_stats.cuda_runtime_ok = 0;
+                std::snprintf(g_device_name, sizeof(g_device_name), "No CUDA GPU detected (CPU OpenMP fallback)");
+            } else {
+                cudaSetDevice(0);
+                cudaDeviceProp prop;
+                std::memset(&prop, 0, sizeof(prop));
+                if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+                    std::snprintf(
+                        g_device_name,
+                        sizeof(g_device_name),
+                        "%s (SM %d.%d, %.1f GB VRAM)",
+                        prop.name,
+                        prop.major,
+                        prop.minor,
+                        static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0)
+                    );
+                }
+                g_device_checked = 1;
+                g_stats.cuda_runtime_ok = 1;
+            }
+        }
+        checked = g_device_checked;
     }
-
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
-        g_device_checked = 0;
-        g_stats.cuda_runtime_ok = 0;
-        std::snprintf(g_device_name, sizeof(g_device_name), "No CUDA GPU detected (CPU OpenMP fallback)");
-        return false;
-    }
-
-    cudaSetDevice(0);
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
-        std::snprintf(
-            g_device_name,
-            sizeof(g_device_name),
-            "%s (SM %d.%d, %.1f GB VRAM)",
-            prop.name,
-            prop.major,
-            prop.minor,
-            static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0)
-        );
-    }
-    g_device_checked = 1;
-    g_stats.cuda_runtime_ok = 1;
-    return true;
+    return checked == 1;
 }
 
 void gpu_reset_stats() {
-    std::lock_guard<std::mutex> lk(g_stats_mtx);
-    g_stats.view_h2d_ms = 0.0;
-    g_stats.view_kernel_ms = 0.0;
-    g_stats.view_d2h_ms = 0.0;
-    g_stats.rad_h2d_ms = 0.0;
-    g_stats.rad_kernel_ms = 0.0;
-    g_stats.rad_d2h_ms = 0.0;
+#pragma omp critical(hipatia_gpu_stats)
+    {
+        g_stats.view_h2d_ms = 0.0;
+        g_stats.view_kernel_ms = 0.0;
+        g_stats.view_d2h_ms = 0.0;
+        g_stats.rad_h2d_ms = 0.0;
+        g_stats.rad_kernel_ms = 0.0;
+        g_stats.rad_d2h_ms = 0.0;
+    }
 }
 
 void gpu_get_stats(HipatiaGpuStats* out) {
     if (!out) return;
     gpu_is_available();
-    std::lock_guard<std::mutex> lk(g_stats_mtx);
-    *out = g_stats;
+#pragma omp critical(hipatia_gpu_stats)
+    {
+        *out = g_stats;
+    }
 }
 
 const char* gpu_get_device_name() {
@@ -704,10 +723,9 @@ int cuda_rad_matmul_and_propagate(
     const size_t NTd = Nz * Tdz;
     const size_t NT = Nz * Tz;
 
-    // Detectar si las entradas tienen energía radiativa y acoplamiento geométrico no nulos
     bool vf_has_nonzero = false;
     for (size_t idx = 0; idx < NN; ++idx) {
-        if (std::fabs(static_cast<double>(h_view_factors[idx])) > 1e-12) {
+        if (h_view_factors[idx] != 0.0f) {
             vf_has_nonzero = true;
             break;
         }
@@ -846,7 +864,6 @@ int cuda_rad_matmul_and_propagate(
         cudaDeviceSynchronize();
         d2h_ms += timer.toc_ms();
     } else {
-        // Respaldo de bajo consumo VRAM: cast N x T_day en GPU y volcado secuencial limpio en host
         d_day_idx.reset();
         d_reflected_out.reset();
         DevBuf<float> d_out_day_f32;
@@ -883,12 +900,7 @@ int cuda_rad_matmul_and_propagate(
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lk(g_stats_mtx);
-        g_stats.rad_h2d_ms += h2d_ms;
-        g_stats.rad_kernel_ms += kern_ms;
-        g_stats.rad_d2h_ms += d2h_ms;
-    }
+    record_rad_stats(h2d_ms, kern_ms, d2h_ms);
 
     if (profile_verbose()) {
         std::fprintf(
@@ -974,12 +986,159 @@ int cuda_diffuse_isotropic(
     cudaDeviceSynchronize();
     const double d2h_ms = timer.toc_ms();
 
-    {
-        std::lock_guard<std::mutex> lk(g_stats_mtx);
-        g_stats.rad_h2d_ms += h2d_ms;
-        g_stats.rad_kernel_ms += kern_ms;
-        g_stats.rad_d2h_ms += d2h_ms;
+    record_rad_stats(h2d_ms, kern_ms, d2h_ms);
+    return 0;
+}
+
+// =============================================================================
+// Descarga CUDA para Irradiancia Difusa de Cielo Anisótropo (FP64)
+// =============================================================================
+int cuda_diffuse_anisotropic(
+    int32_t N,
+    int32_t P,
+    int32_t T,
+    int32_t T_act,
+    const double* h_cell_normals_ezs,
+    const double* h_patch_dirs,
+    const double* h_omega_vec,
+    const uint8_t* h_sky_mask,
+    const float* h_tau_matrix,
+    const double* h_l_vi,
+    const double* h_K_vec,
+    const int32_t* h_active_t,
+    float* h_diffuse_irradiance,
+    float* h_unoccluded_diffuse
+) {
+    if (!gpu_is_available() || N <= 0 || P <= 0 || T <= 0 || T_act <= 0) return -1;
+
+    const size_t Nz = static_cast<size_t>(N);
+    const size_t Pz = static_cast<size_t>(P);
+    const size_t Tz = static_cast<size_t>(T);
+    const size_t Taz = static_cast<size_t>(T_act);
+    const size_t NP = Nz * Pz;
+    const size_t PTa = Pz * Taz;
+    const size_t NTa = Nz * Taz;
+    const size_t NT = Nz * Tz;
+
+    DevBuf<double> d_normals, d_pdirs, d_omega, d_lvi, d_K, d_W, d_S;
+    DevBuf<uint8_t> d_smask;
+    DevBuf<float> d_tau, d_out;
+    DevBuf<int32_t> d_act;
+
+    if (!d_normals.alloc(Nz * 3) || !d_pdirs.alloc(Pz * 3) || !d_omega.alloc(Pz) ||
+        !d_smask.alloc(Pz) || !d_tau.alloc(NP) || !d_lvi.alloc(PTa) ||
+        !d_K.alloc(Taz) || !d_act.alloc(Taz) || !d_W.alloc(NP) ||
+        !d_S.alloc(NTa) || !d_out.alloc(NT)) {
+        return -2;
     }
+
+    CudaTimer timer;
+    double h2d_ms = 0.0;
+    double kern_ms = 0.0;
+    double d2h_ms = 0.0;
+
+    timer.tic();
+    if (cudaMemcpy(d_normals.ptr, h_cell_normals_ezs, Nz * 3 * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_pdirs.ptr, h_patch_dirs, Pz * 3 * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_omega.ptr, h_omega_vec, Pz * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_smask.ptr, h_sky_mask, Pz * sizeof(uint8_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_tau.ptr, h_tau_matrix, NP * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_lvi.ptr, h_l_vi, PTa * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_K.ptr, h_K_vec, Taz * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_act.ptr, h_active_t, Taz * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        return -3;
+    }
+    h2d_ms += timer.toc_ms();
+
+    cublasHandle_t cublas = nullptr;
+    bool has_cublas = (cublasCreate(&cublas) == CUBLAS_STATUS_SUCCESS);
+    if (has_cublas) {
+        cublasSetStream(cublas, 0);
+        cublasSetPointerMode(cublas, CUBLAS_POINTER_MODE_HOST);
+    }
+    const char* force_tiled = std::getenv("HIPATIA_RAD_TILED_KERNEL");
+    const bool use_cublas = has_cublas && !(force_tiled && std::strcmp(force_tiled, "1") == 0);
+
+    dim3 blkW(32, 8);
+    dim3 grdW(
+        static_cast<unsigned int>((P + blkW.x - 1) / blkW.x),
+        static_cast<unsigned int>((N + blkW.y - 1) / blkW.y)
+    );
+    dim3 blkS(32, 8);
+    dim3 grdS(
+        static_cast<unsigned int>((T_act + blkS.x - 1) / blkS.x),
+        static_cast<unsigned int>((N + blkS.y - 1) / blkS.y)
+    );
+
+    // 1) Componente ocluida (con tau)
+    timer.tic();
+    if (!d_out.zero() || !d_S.zero()) {
+        if (has_cublas) cublasDestroy(cublas);
+        return -4;
+    }
+    cudaGetLastError();
+    build_aniso_weights_fp64_kernel<<<grdW, blkW>>>(
+        N, P, 1,
+        d_normals.ptr, d_pdirs.ptr, d_omega.ptr, d_smask.ptr, d_tau.ptr, d_W.ptr
+    );
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+        !run_rowmajor_dgemm_fp64(cublas, use_cublas, N, T_act, P, d_W.ptr, d_lvi.ptr, d_S.ptr, false)) {
+        if (has_cublas) cublasDestroy(cublas);
+        return -5;
+    }
+    scatter_aniso_fp64_to_fp32_kernel<<<grdS, blkS>>>(
+        N, T, T_act, d_S.ptr, d_K.ptr, d_act.ptr, d_out.ptr
+    );
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        if (has_cublas) cublasDestroy(cublas);
+        return -6;
+    }
+    kern_ms += timer.toc_ms();
+
+    timer.tic();
+    if (cudaMemcpy(h_diffuse_irradiance, d_out.ptr, NT * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (has_cublas) cublasDestroy(cublas);
+        return -7;
+    }
+    cudaDeviceSynchronize();
+    d2h_ms += timer.toc_ms();
+
+    // 2) Componente no ocluida (solo sky_mask)
+    d_tau.reset();
+    timer.tic();
+    if (!d_out.zero() || !d_S.zero()) {
+        if (has_cublas) cublasDestroy(cublas);
+        return -8;
+    }
+    cudaGetLastError();
+    build_aniso_weights_fp64_kernel<<<grdW, blkW>>>(
+        N, P, 0,
+        d_normals.ptr, d_pdirs.ptr, d_omega.ptr, d_smask.ptr, nullptr, d_W.ptr
+    );
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+        !run_rowmajor_dgemm_fp64(cublas, use_cublas, N, T_act, P, d_W.ptr, d_lvi.ptr, d_S.ptr, false)) {
+        if (has_cublas) cublasDestroy(cublas);
+        return -9;
+    }
+    scatter_aniso_fp64_to_fp32_kernel<<<grdS, blkS>>>(
+        N, T, T_act, d_S.ptr, d_K.ptr, d_act.ptr, d_out.ptr
+    );
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        if (has_cublas) cublasDestroy(cublas);
+        return -10;
+    }
+    kern_ms += timer.toc_ms();
+
+    if (has_cublas) cublasDestroy(cublas);
+
+    timer.tic();
+    if (cudaMemcpy(h_unoccluded_diffuse, d_out.ptr, NT * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return -11;
+    }
+    cudaDeviceSynchronize();
+    d2h_ms += timer.toc_ms();
+
+    record_rad_stats(h2d_ms, kern_ms, d2h_ms);
     return 0;
 }
 
@@ -1006,11 +1165,10 @@ int cuda_view_factors(
     DevBuf<double> d_area_frac;
     DevBuf<double> d_normals;
     DevBuf<int32_t> d_targets;
-    DevBuf<double> d_vf_fp64;
     DevBuf<float> d_vf_f32;
 
     if (!d_a_all.alloc(n_p * 3) || !d_area_frac.alloc(n_p) || !d_normals.alloc(n_c * 3) ||
-        !d_targets.alloc(n_c * n_p) || !d_vf_fp64.alloc(total_vf) || !d_vf_f32.alloc(total_vf)) {
+        !d_targets.alloc(n_c * n_p) || !d_vf_f32.alloc(total_vf)) {
         return -2;
     }
 
@@ -1020,22 +1178,21 @@ int cuda_view_factors(
         cudaMemcpy(d_area_frac.ptr, h_patch_area_fraction, n_p * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(d_normals.ptr, h_cell_normals, n_c * 3 * sizeof(double), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(d_targets.ptr, h_vf_targets, n_c * n_p * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-        !d_vf_fp64.zero()) {
+        !d_vf_f32.zero()) {
         return -3;
     }
     const double h2d_ms = timer.toc_ms();
 
     timer.tic();
     cudaGetLastError();
-    view_factors_fp64_kernel<<<static_cast<unsigned int>(n_cells), 256>>>(
-        n_cells, n_patches,
-        d_a_all.ptr, d_area_frac.ptr, d_normals.ptr, d_targets.ptr,
-        d_vf_fp64.ptr
-    );
     {
         const unsigned int blk = 256;
-        const unsigned int grd = static_cast<unsigned int>((total_vf + blk - 1) / blk);
-        cast_double_to_float_kernel<<<grd, blk>>>(total_vf, d_vf_fp64.ptr, d_vf_f32.ptr);
+        const unsigned int grd = static_cast<unsigned int>((n_c + blk - 1) / blk);
+        view_factors_fp64_kernel<<<grd, blk>>>(
+            n_cells, n_patches,
+            d_a_all.ptr, d_area_frac.ptr, d_normals.ptr, d_targets.ptr,
+            d_vf_f32.ptr
+        );
     }
     if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         return -4;
@@ -1049,12 +1206,7 @@ int cuda_view_factors(
     cudaDeviceSynchronize();
     const double d2h_ms = timer.toc_ms();
 
-    {
-        std::lock_guard<std::mutex> lk(g_stats_mtx);
-        g_stats.view_h2d_ms += h2d_ms;
-        g_stats.view_kernel_ms += kern_ms;
-        g_stats.view_d2h_ms += d2h_ms;
-    }
+    record_view_stats(h2d_ms, kern_ms, d2h_ms);
 
     if (profile_verbose()) {
         std::fprintf(
@@ -1183,12 +1335,7 @@ int cuda_view_ray_tracing(
     cudaDeviceSynchronize();
     const double d2h_ms = timer.toc_ms();
 
-    {
-        std::lock_guard<std::mutex> lk(g_stats_mtx);
-        g_stats.view_h2d_ms += h2d_ms;
-        g_stats.view_kernel_ms += kern_ms;
-        g_stats.view_d2h_ms += d2h_ms;
-    }
+    record_view_stats(h2d_ms, kern_ms, d2h_ms);
 
     if (profile_verbose()) {
         std::fprintf(

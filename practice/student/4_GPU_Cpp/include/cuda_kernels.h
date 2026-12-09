@@ -47,6 +47,24 @@ int cuda_diffuse_isotropic(
     float* h_unoccluded_diffuse        // N x T salida
 );
 
+// Descarga a GPU: irradiancia difusa de cielo anisótropo en double (FP64)
+int cuda_diffuse_anisotropic(
+    int32_t N,
+    int32_t P,
+    int32_t T,
+    int32_t T_act,
+    const double* h_cell_normals_ezs,  // N x 3 (double)
+    const double* h_patch_dirs,        // P x 3 (double)
+    const double* h_omega_vec,         // P (double)
+    const uint8_t* h_sky_mask,         // P (uint8)
+    const float* h_tau_matrix,         // N x P (float32)
+    const double* h_l_vi,              // P x T_act (double)
+    const double* h_K_vec,             // T_act (double)
+    const int32_t* h_active_t,         // T_act (int32)
+    float* h_diffuse_irradiance,       // N x T salida (float32)
+    float* h_unoccluded_diffuse        // N x T salida (float32)
+);
+
 // Descarga a GPU: trazado de rayos por (celda origen, parche) en precisión doble IEEE-754
 int cuda_view_ray_tracing(
     const ViewRayTracingInputs* in,

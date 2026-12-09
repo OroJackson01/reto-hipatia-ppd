@@ -9,7 +9,7 @@
 # ==============================================================================
 
 CXX ?= g++
-CXXFLAGS ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -flto -Wall -Wextra -std=c++17 -fPIC -Iinclude
+CXXFLAGS ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -flto -Wall -Wextra -std=c++14 -fPIC -Iinclude
 ifeq ($(OS),Windows_NT)
     LDFLAGS ?= -shared -flto -static-libgcc -static-libstdc++
 else

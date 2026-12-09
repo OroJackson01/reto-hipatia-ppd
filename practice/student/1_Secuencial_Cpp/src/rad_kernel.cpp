@@ -1,9 +1,56 @@
 #include "rad_kernel.h"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-#include <algorithm>
+
+namespace {
+
+const double RAD_PI = 3.14159265358979323846;
+const double SOLAR_CONSTANT = 1367.0;
+
+// Intervalos de claridad celeste y tabla empírica de coeficientes del modelo de cielo anisótropo
+const double ANISO_EPS_BINS[8] = {
+    1.0, 1.065, 1.23, 1.5, 1.95, 2.8, 4.5, 6.2
+};
+
+const double ANISO_COEFFS[8][20] = {
+    { 1.3525,  -0.2576,  -0.2690,  -1.4366,  -0.7670,   0.0007,   1.2734,  -0.1233,
+      2.8000,   0.6004,   1.2375,   1.0000,   1.8734,   0.6297,   0.9738,   0.2809,
+      0.0356,  -0.1246,  -0.5718,   0.9938},
+    {-1.2219,  -0.7730,   1.4148,   1.1016,  -0.2054,   0.0367,  -3.9128,   0.9156,
+      6.9750,   0.1774,   6.4477,  -0.1239,  -1.5798,  -0.5081,  -1.7812,   0.1080,
+      0.2624,   0.0672,  -0.2190,  -0.4285},
+    {-1.1000,  -0.2515,   0.8952,   0.0156,   0.2782,  -0.1812,  -4.5000,   1.1766,
+     24.7219, -13.0812, -37.7000,  34.8438,  -5.0000,   1.5218,   3.9229,  -2.6204,
+     -0.0156,   0.1597,   0.4199,  -0.5562},
+    {-0.5484,  -0.6654,  -0.2672,   0.7117,   0.7234,  -0.6219,  -5.6812,   2.6297,
+     33.3389, -18.3000, -62.2500,  52.0781,  -3.5000,   0.0016,   1.1477,   0.1062,
+      0.4659,  -0.3296,  -0.0876,  -0.0329},
+    {-0.6000,  -0.3566,  -2.5000,   2.3250,   0.2937,   0.0496,  -5.6812,   1.8415,
+     21.0000,  -4.7656, -21.5906,   7.2492,  -3.5000,  -0.1554,   1.4062,   0.3988,
+      0.0032,   0.0766,  -0.0656,  -0.1294},
+    {-1.0156,  -0.3670,   1.0078,   1.4051,   0.2875,  -0.5328,  -3.8500,   3.3750,
+     14.0000,  -0.9999,  -7.1406,   7.5469,  -3.4000,  -0.1078,  -1.0750,   1.5702,
+     -0.0672,   0.4016,   0.3017,  -0.4844},
+    {-1.0000,   0.0211,   0.5025,  -0.5119,  -0.3000,   0.1922,   0.7023,  -1.6317,
+     19.0000,  -5.0000,   1.2438,  -1.9094,  -4.0000,   0.0250,   0.3844,   0.2656,
+      1.0468,  -0.3788,  -2.4517,   1.4656},
+    {-1.0500,   0.0289,   0.4260,   0.3590,  -0.3250,   0.1156,   0.7781,   0.0025,
+     31.0625, -14.5000, -46.1148,  55.3750,  -7.2312,   0.4050,  13.3500,   0.6234,
+      1.5000,  -0.6426,   1.8564,   0.5636}
+};
+
+inline double clamp_fp64(double v, double lo, double hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline double aniso_linear_coeff(const double* cf, int i0, double Z, double delta_eff) {
+    return cf[i0] + cf[i0 + 1] * Z + delta_eff * (cf[i0 + 2] + cf[i0 + 3] * Z);
+}
+
+} // namespace
 
 /**
  * Inversión Gauss-Jordan con pivoteo parcial en precisión doble (double) para máxima estabilidad.
@@ -94,17 +141,17 @@ int run_reflected_irradiance_c(
     const size_t Nz = (size_t)N;
     const size_t Tz = (size_t)T;
 
-    // 1. Construir matriz A = I - diag(rho) * VF en double
+    // 1. Construir matriz A = I - diag(rho) * VF en double (FP64)
     std::vector<double> A(Nz * Nz);
     for (int i = 0; i < N; ++i) {
-        double rho_i = reflectivities[i];
+        const double rho_i = static_cast<double>(reflectivities[i]);
         for (int j = 0; j < N; ++j) {
-            double vf_val = view_factors[(size_t)i * N + j];
+            const double vf_val = static_cast<double>(view_factors[(size_t)i * N + j]);
             A[(size_t)i * N + j] = ((i == j) ? 1.0 : 0.0) - rho_i * vf_val;
         }
     }
 
-    // 2. Invertir A una sola vez O(N^3)
+    // 2. Invertir A una sola vez O(N^3) en double
     std::vector<double> A_inv(Nz * Nz);
     if (!invert_double_matrix(N, A.data(), A_inv.data())) {
         return -2;
@@ -114,11 +161,11 @@ int run_reflected_irradiance_c(
     std::vector<double>().swap(A);
     std::vector<double> M(Nz * Nz, 0.0);
     for (int i = 0; i < N; ++i) {
+        double* m_row = &M[(size_t)i * N];
         for (int k = 0; k < N; ++k) {
-            double vf_ik = (double)view_factors[(size_t)i * N + k];
-            if (std::fabs(vf_ik) > 1e-12) {
+            const double vf_ik = static_cast<double>(view_factors[(size_t)i * N + k]);
+            if (vf_ik != 0.0) {
                 const double* a_row = &A_inv[(size_t)k * N];
-                double* m_row = &M[(size_t)i * N];
                 for (int j = 0; j < N; ++j) {
                     m_row[j] += vf_ik * a_row[j];
                 }
@@ -127,16 +174,14 @@ int run_reflected_irradiance_c(
     }
     std::vector<double>().swap(A_inv);
 
-    // 4. Detectar timesteps con radiación (RHS(k,t) = (beam+diffuse)*rho(k) > 0 para algún k;
-    //    sin umbral: solo se descartan las horas estrictamente nulas) y compactar RHS solo para
-    //    esos T_day pasos: rhs_day[k * T_day + td] en double
+    // 4. Detectar timesteps activos con radiación en double y compactar rhs_day[k * T_day + td] en double
     std::vector<uint8_t> has_rad(Tz, 0);
     for (int k = 0; k < N; ++k) {
         const float* b_row = &beam_irradiance[(size_t)k * T];
         const float* d_row = &diffuse_irradiance[(size_t)k * T];
-        const double rho_k = (double)reflectivities[k];
+        const double rho_k = static_cast<double>(reflectivities[k]);
         for (int t = 0; t < T; ++t) {
-            double r = ((double)b_row[t] + (double)d_row[t]) * rho_k;
+            const double r = (static_cast<double>(b_row[t]) + static_cast<double>(d_row[t])) * rho_k;
             if (r > 0.0) has_rad[t] = 1;
         }
     }
@@ -148,7 +193,6 @@ int run_reflected_irradiance_c(
     }
     const size_t T_day = day_idx.size();
 
-    // Todo a cero (horas nocturnas incluidas); las diurnas se sobrescriben al final
     std::fill(reflected_irradiance, reflected_irradiance + Nz * Tz, 0.0f);
 
     if (T_day == 0) {
@@ -159,17 +203,15 @@ int run_reflected_irradiance_c(
     for (int k = 0; k < N; ++k) {
         const float* b_row = &beam_irradiance[(size_t)k * T];
         const float* d_row = &diffuse_irradiance[(size_t)k * T];
-        const float rho_k = reflectivities[k];
+        const double rho_k = static_cast<double>(reflectivities[k]);
         double* rd_row = &rhs_day[(size_t)k * T_day];
         for (size_t td = 0; td < T_day; ++td) {
             const int t = day_idx[td];
-            rd_row[td] = (double)((b_row[t] + d_row[t]) * rho_k);
+            rd_row[td] = (static_cast<double>(b_row[t]) + static_cast<double>(d_row[t])) * rho_k;
         }
     }
 
-    // 5. reflected(i, td) = sum_k M(i, k) * rhs(k, td)
-    //    SAXPY en double (64 bits): i fuera, k desenrollado x4, td (contiguo) dentro;
-    //    un único cast a float al volcar al buffer de salida.
+    // 5. reflected(i, td) = sum_k M(i, k) * rhs(k, td) en double (FP64)
     std::vector<double> acc(T_day);
     for (int i = 0; i < N; ++i) {
         double* __restrict out_i = acc.data();
@@ -199,10 +241,9 @@ int run_reflected_irradiance_c(
             }
         }
 
-        // Volcado a las columnas activas (las nocturnas ya están a 0.0f): único cast a float
         float* dst = &reflected_irradiance[(size_t)i * T];
         for (size_t td = 0; td < T_day; ++td) {
-            dst[day_idx[td]] = (float)out_i[td];
+            dst[day_idx[td]] = static_cast<float>(out_i[td]);
         }
     }
 
@@ -227,28 +268,27 @@ int run_diffuse_isotropic_c(
         return -1;
     }
 
-    std::vector<double> vf_sky_occ(N, 0.0);
-    std::vector<double> vf_sky_unocc(N, 0.0);
+    std::vector<double> vf_sky_occ((size_t)N, 0.0);
+    std::vector<double> vf_sky_unocc((size_t)N, 0.0);
 
-    // Calcular factores de visión hacia el cielo por celda
     for (int i = 0; i < N; ++i) {
-        double nx = (double)cell_normals[i * 3 + 0];
-        double ny = (double)cell_normals[i * 3 + 1];
-        double nz = (double)cell_normals[i * 3 + 2];
+        const double nx = static_cast<double>(cell_normals[(size_t)i * 3 + 0]);
+        const double ny = static_cast<double>(cell_normals[(size_t)i * 3 + 1]);
+        const double nz = static_cast<double>(cell_normals[(size_t)i * 3 + 2]);
 
         double sum_occ = 0.0;
         double sum_unocc = 0.0;
 
         for (int p = 0; p < P; ++p) {
-            double px = (double)patch_dirs[p * 3 + 0];
-            double py = (double)patch_dirs[p * 3 + 1];
-            double pz = (double)patch_dirs[p * 3 + 2];
+            const double px = static_cast<double>(patch_dirs[(size_t)p * 3 + 0]);
+            const double py = static_cast<double>(patch_dirs[(size_t)p * 3 + 1]);
+            const double pz = static_cast<double>(patch_dirs[(size_t)p * 3 + 2]);
 
-            double dot = nx * px + ny * py + nz * pz;
-            double cos_theta = (dot > 0.0) ? dot : 0.0;
+            const double dot = nx * px + ny * py + nz * pz;
+            const double cos_theta = (dot > 0.0) ? dot : 0.0;
 
-            double w = (double)omega_vec[p];
-            double tau = (double)tau_matrix[i * P + p];
+            const double w = static_cast<double>(omega_vec[p]);
+            const double tau = static_cast<double>(tau_matrix[(size_t)i * P + p]);
 
             sum_occ += cos_theta * tau * w;
             if (sky_mask[p]) {
@@ -256,21 +296,248 @@ int run_diffuse_isotropic_c(
             }
         }
 
-        vf_sky_occ[i] = sum_occ;
-        vf_sky_unocc[i] = sum_unocc;
+        vf_sky_occ[(size_t)i] = sum_occ;
+        vf_sky_unocc[(size_t)i] = sum_unocc;
     }
 
-    // Difusión horaria = vf * diffuse_horiz_used
     for (int i = 0; i < N; ++i) {
-        double vocc = vf_sky_occ[i];
-        double vunocc = vf_sky_unocc[i];
-        float* diff_row = &diffuse_irradiance[i * T];
-        float* unocc_row = &unoccluded_diffuse[i * T];
+        const double vocc = vf_sky_occ[(size_t)i];
+        const double vunocc = vf_sky_unocc[(size_t)i];
+        float* diff_row = &diffuse_irradiance[(size_t)i * T];
+        float* unocc_row = &unoccluded_diffuse[(size_t)i * T];
 
         for (int t = 0; t < T; ++t) {
-            double d_horiz = (double)diffuse_horiz_used[t];
-            diff_row[t] = (float)(vocc * d_horiz);
-            unocc_row[t] = (float)(vunocc * d_horiz);
+            const double d_horiz = static_cast<double>(diffuse_horiz_used[t]);
+            diff_row[t] = static_cast<float>(vocc * d_horiz);
+            unocc_row[t] = static_cast<float>(vunocc * d_horiz);
+        }
+    }
+
+    return 0;
+}
+
+int run_diffuse_anisotropic_c(
+    int32_t N,
+    int32_t P,
+    int32_t T,
+    const float* cell_normals_enu,
+    const double* patch_az_rad,
+    const double* patch_elev_rad,
+    const double* patch_area_fraction,
+    const float* tau_matrix,
+    const float* diffuse_horiz,
+    const float* direct_horiz,
+    const float* solar_az_deg,
+    const float* solar_elev_deg,
+    double min_solar_elevation,
+    float* diffuse_irradiance,
+    float* unoccluded_diffuse
+) {
+    if (!cell_normals_enu || !patch_az_rad || !patch_elev_rad || !patch_area_fraction ||
+        !tau_matrix || !diffuse_horiz || !direct_horiz || !solar_az_deg || !solar_elev_deg ||
+        !diffuse_irradiance || !unoccluded_diffuse || N <= 0 || P <= 0 || T <= 0) {
+        return -1;
+    }
+
+    const size_t Nz = (size_t)N;
+    const size_t Pz = (size_t)P;
+    const size_t Tz = (size_t)T;
+
+    // 1. Corrección de excentricidad orbital
+    std::vector<double> eps0(Tz, 1.0);
+    if (T == 8760) {
+        for (int t = 0; t < T; ++t) {
+            const int day_of_year = (t / 24) + 1;
+            const double gamma_doy = 2.0 * RAD_PI * static_cast<double>(day_of_year - 1) / 365.0;
+            eps0[(size_t)t] = 1.000110
+                            + 0.034221 * std::cos(gamma_doy)
+                            + 0.001280 * std::sin(gamma_doy)
+                            + 0.000719 * std::cos(2.0 * gamma_doy)
+                            + 0.000077 * std::sin(2.0 * gamma_doy);
+        }
+    }
+
+    // 2. Geometría de celdas [E, Z, S] y parches esféricos en double
+    std::vector<double> cell_normals(Nz * 3);
+    for (int i = 0; i < N; ++i) {
+        cell_normals[(size_t)i * 3 + 0] = static_cast<double>(cell_normals_enu[(size_t)i * 3 + 0]);
+        cell_normals[(size_t)i * 3 + 1] = static_cast<double>(cell_normals_enu[(size_t)i * 3 + 2]);
+        cell_normals[(size_t)i * 3 + 2] = -static_cast<double>(cell_normals_enu[(size_t)i * 3 + 1]);
+    }
+
+    double af_sum = 0.0;
+    for (int p = 0; p < P; ++p) {
+        af_sum += patch_area_fraction[p];
+    }
+
+    std::vector<uint8_t> sky_mask(Pz, 0);
+    std::vector<double> cos_zeta(Pz);
+    std::vector<double> cos_zeta_safe(Pz);
+    std::vector<double> patch_dirs(Pz * 3);
+    std::vector<double> omega_vec(Pz);
+
+    for (int p = 0; p < P; ++p) {
+        const double elev = patch_elev_rad[p];
+        const double az = patch_az_rad[p];
+        sky_mask[(size_t)p] = (elev > 0.0) ? 1 : 0;
+        const double zenith = RAD_PI * 0.5 - elev;
+        const double cz = std::cos(zenith);
+        cos_zeta[(size_t)p] = cz;
+        cos_zeta_safe[(size_t)p] = (cz > 0.017) ? cz : 0.017;
+        patch_dirs[(size_t)p * 3 + 0] = std::cos(elev) * std::sin(az);
+        patch_dirs[(size_t)p * 3 + 1] = std::sin(elev);
+        patch_dirs[(size_t)p * 3 + 2] = -std::cos(elev) * std::cos(az);
+        omega_vec[(size_t)p] = (af_sum > 0.0)
+            ? (4.0 * RAD_PI * (patch_area_fraction[p] / af_sum))
+            : (4.0 * RAD_PI / static_cast<double>(P));
+    }
+
+    // 3. Selección de pasos diurnos activos (elev_ok) y cálculo de luminancia relativa l_vi y factor K
+    std::vector<int> active_t;
+    active_t.reserve(Tz);
+    for (int t = 0; t < T; ++t) {
+        if (static_cast<double>(solar_elev_deg[t]) >= min_solar_elevation) {
+            active_t.push_back(t);
+        }
+    }
+
+    std::fill(diffuse_irradiance, diffuse_irradiance + Nz * Tz, 0.0f);
+    std::fill(unoccluded_diffuse, unoccluded_diffuse + Nz * Tz, 0.0f);
+
+    const size_t T_act = active_t.size();
+    if (T_act == 0) {
+        return 0;
+    }
+
+    std::vector<double> l_vi(Pz * T_act, 0.0);
+    std::vector<double> K_vec(T_act, 0.0);
+
+    for (size_t td = 0; td < T_act; ++td) {
+        const int t = active_t[td];
+        const double s_elev_deg = static_cast<double>(solar_elev_deg[t]);
+        const double s_az_deg = static_cast<double>(solar_az_deg[t]);
+        const double dhi = static_cast<double>(diffuse_horiz[t]);
+        const double bhi = static_cast<double>(direct_horiz[t]);
+
+        const double s_elev_rad = s_elev_deg * (RAD_PI / 180.0);
+        const double s_zen_deg = 90.0 - s_elev_deg;
+        const double Z = s_zen_deg * (RAD_PI / 180.0);
+        const double sin_elev = std::sin(s_elev_rad);
+        const double dni = (std::fabs(sin_elev) > 1e-12) ? (bhi / sin_elev) : 0.0;
+
+        const double cos_z_ky = std::cos(Z);
+        const double am = (s_zen_deg < 90.0)
+            ? (1.0 / (cos_z_ky + 0.50572 * std::pow(96.07995 - s_zen_deg, -1.6364)))
+            : 0.0;
+
+        const double ktz3 = 1.041 * Z * Z * Z;
+        const double epsilon = (dhi > 1e-3)
+            ? (((dhi + dni) / dhi + ktz3) / (1.0 + ktz3))
+            : 1.0;
+        const double delta = dhi * am / (SOLAR_CONSTANT * eps0[(size_t)t]);
+
+        int bin_idx = static_cast<int>(std::upper_bound(ANISO_EPS_BINS, ANISO_EPS_BINS + 8, epsilon) - ANISO_EPS_BINS) - 1;
+        if (bin_idx < 0) bin_idx = 0;
+        if (bin_idx > 7) bin_idx = 7;
+
+        const double* cf = ANISO_COEFFS[bin_idx];
+        const double delta_eff = ((epsilon > 1.065) && (epsilon < 2.8))
+            ? ((delta < 0.2) ? 0.2 : delta)
+            : delta;
+
+        const double a_c = aniso_linear_coeff(cf, 0, Z, delta_eff);
+        const double b_c = aniso_linear_coeff(cf, 4, Z, delta_eff);
+        const double e_c = aniso_linear_coeff(cf, 16, Z, delta_eff);
+
+        double c_c = 0.0;
+        double d_c = 0.0;
+        if (bin_idx == 0) {
+            const double c_base = delta_eff * (cf[8] + cf[9] * Z);
+            c_c = std::exp(std::pow(c_base, cf[10])) - cf[11];
+            d_c = -std::exp(delta_eff * (cf[12] + cf[13] * Z)) + cf[14] + delta_eff * cf[15];
+        } else {
+            c_c = aniso_linear_coeff(cf, 8, Z, delta_eff);
+            d_c = aniso_linear_coeff(cf, 12, Z, delta_eff);
+        }
+
+        const double s_az_rad = s_az_deg * (RAD_PI / 180.0);
+        const double sx = std::cos(s_elev_rad) * std::sin(s_az_rad);
+        const double sy = std::sin(s_elev_rad);
+        const double sz = -std::cos(s_elev_rad) * std::cos(s_az_rad);
+
+        double norm_sum = 0.0;
+        for (int p = 0; p < P; ++p) {
+            const double cos_g = clamp_fp64(
+                patch_dirs[(size_t)p * 3 + 0] * sx +
+                patch_dirs[(size_t)p * 3 + 1] * sy +
+                patch_dirs[(size_t)p * 3 + 2] * sz,
+                -1.0, 1.0
+            );
+            const double gamma = std::acos(cos_g);
+            const double exp_arg = clamp_fp64(b_c / cos_zeta_safe[(size_t)p], -50.0, 50.0);
+            double phi = 1.0 + a_c * std::exp(exp_arg);
+            if (phi < 0.0) phi = 0.0;
+            double psi = 1.0 + c_c * std::exp(d_c * gamma) + e_c * cos_g * cos_g;
+            if (psi < 0.0) psi = 0.0;
+            const double rad = phi * psi;
+            l_vi[(size_t)p * T_act + td] = rad;
+            if (sky_mask[(size_t)p]) {
+                norm_sum += rad * cos_zeta[(size_t)p] * omega_vec[(size_t)p];
+            }
+        }
+        K_vec[td] = (norm_sum > 1e-6) ? (dhi / norm_sum) : 0.0;
+    }
+
+    // 4. Integración por celda y paso horario activo en double: max(0, (weights @ l_vi) * K)
+    std::vector<double> sum_occ(T_act);
+    std::vector<double> sum_unocc(T_act);
+
+    for (int i = 0; i < N; ++i) {
+        std::fill(sum_occ.begin(), sum_occ.end(), 0.0);
+        std::fill(sum_unocc.begin(), sum_unocc.end(), 0.0);
+
+        const double nx = cell_normals[(size_t)i * 3 + 0];
+        const double ny = cell_normals[(size_t)i * 3 + 1];
+        const double nz = cell_normals[(size_t)i * 3 + 2];
+        const float* tau_row = &tau_matrix[(size_t)i * P];
+
+        for (int p = 0; p < P; ++p) {
+            const double dot = nx * patch_dirs[(size_t)p * 3 + 0]
+                             + ny * patch_dirs[(size_t)p * 3 + 1]
+                             + nz * patch_dirs[(size_t)p * 3 + 2];
+            if (dot <= 0.0) continue;
+
+            const double w_base = dot * omega_vec[(size_t)p];
+            const double w_occ = w_base * static_cast<double>(tau_row[p]);
+            const bool is_sky = (sky_mask[(size_t)p] != 0);
+            const double* __restrict l_row = &l_vi[(size_t)p * T_act];
+
+            if (w_occ > 0.0 && is_sky) {
+                for (size_t td = 0; td < T_act; ++td) {
+                    const double lv = l_row[td];
+                    sum_occ[td] += w_occ * lv;
+                    sum_unocc[td] += w_base * lv;
+                }
+            } else if (w_occ > 0.0) {
+                for (size_t td = 0; td < T_act; ++td) {
+                    sum_occ[td] += w_occ * l_row[td];
+                }
+            } else if (is_sky) {
+                for (size_t td = 0; td < T_act; ++td) {
+                    sum_unocc[td] += w_base * l_row[td];
+                }
+            }
+        }
+
+        float* dst_occ = &diffuse_irradiance[(size_t)i * Tz];
+        float* dst_unocc = &unoccluded_diffuse[(size_t)i * Tz];
+        for (size_t td = 0; td < T_act; ++td) {
+            const int t = active_t[td];
+            const double k_val = K_vec[td];
+            const double val_occ = sum_occ[td] * k_val;
+            const double val_unocc = sum_unocc[td] * k_val;
+            dst_occ[t] = static_cast<float>((val_occ > 0.0) ? val_occ : 0.0);
+            dst_unocc[t] = static_cast<float>((val_unocc > 0.0) ? val_unocc : 0.0);
         }
     }
 

@@ -55,7 +55,7 @@ endif
 # CPPFLAGS (defines + includes) va separado de CXXFLAGS para que sobrescribir CXXFLAGS desde la
 # línea de comandos o el entorno no elimine el define imprescindible.
 CPPFLAGS += -DHIPATIA_BUILD_DLL -I$(INCDIR) $(PLATFORM_CPPFLAGS)
-CXXFLAGS ?= $(OPT) -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++17 $(PLATFORM_CXXFLAGS)
+CXXFLAGS ?= $(OPT) -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++14 $(PLATFORM_CXXFLAGS)
 LDFLAGS  ?= -shared -flto -fopenmp
 
 SOURCES = $(wildcard $(SRCDIR)/*.cpp)

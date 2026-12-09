@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(hipatia_native LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(USE_CUDA "Enable CUDA GPU acceleration for View and Rad kernels" ON)
@@ -22,6 +22,8 @@ set(SOURCES
 
 if (USE_CUDA AND CMAKE_CUDA_COMPILER)
     enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 14)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     find_package(CUDAToolkit REQUIRED)
     list(APPEND SOURCES src/cuda_kernels.cu)
     add_library(hipatia_native SHARED ${SOURCES})

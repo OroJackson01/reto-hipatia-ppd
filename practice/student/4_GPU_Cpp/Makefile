@@ -61,7 +61,7 @@ ifeq ($(CUDA_ENABLED),1)
     ifeq ($(OS),Windows_NT)
         # En Windows nvcc emplea MSVC (cl.exe + link.exe); se incluyen explícitamente /MD y
         # las librerías CRT dinámicas (ucrt/msvcrt/vcruntime) para evitar LNK2019.
-        NVCCFLAGS ?= -O3 $(CUDA_ARCH) -DUSE_CUDA=1 -std=c++17 -I$(INCDIR) -Xcompiler "/O2,/openmp,/EHsc,/MD"
+        NVCCFLAGS ?= -O3 $(CUDA_ARCH) -DUSE_CUDA=1 -std=c++14 -I$(INCDIR) -Xcompiler "/O2,/openmp,/EHsc,/MD"
         NVCC_LDFLAGS ?= -shared -Xcompiler "/MD,/openmp" -Xlinker "/DEFAULTLIB:ucrt.lib,/DEFAULTLIB:msvcrt.lib,/DEFAULTLIB:vcruntime.lib" -lcublas -lcudart
         CPP_OBJS = $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.obj,$(CPP_SOURCES))
         CU_OBJS  = $(BUILDDIR)/cuda_kernels.obj
@@ -82,8 +82,8 @@ $(BUILDDIR)/%.obj: $(SRCDIR)/%.cu
 
     else
         CUDA_PATH ?= /usr/local/cuda
-        CXXFLAGS  ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++17 -fPIC -DUSE_CUDA=1 -I$(INCDIR)
-        NVCCFLAGS ?= -O3 $(CUDA_ARCH) -DUSE_CUDA=1 -std=c++17 -I$(INCDIR) -Xcompiler "-O3 -fPIC"
+        CXXFLAGS  ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++14 -fPIC -DUSE_CUDA=1 -I$(INCDIR)
+        NVCCFLAGS ?= -O3 $(CUDA_ARCH) -DUSE_CUDA=1 -std=c++14 -I$(INCDIR) -Xcompiler "-O3 -fPIC"
         LDFLAGS   ?= -shared -fopenmp -L$(CUDA_PATH)/lib64 -lcublas -lcudart
         CPP_OBJS  = $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.o,$(CPP_SOURCES))
         CU_OBJS   = $(BUILDDIR)/cuda_kernels.o
@@ -107,7 +107,7 @@ $(BUILDDIR)/%.o: $(SRCDIR)/%.cu
 # Modo 2: Fallback CPU OpenMP sin GPU (USE_CUDA=0)
 # ------------------------------------------------------------------------------
 else
-    CXXFLAGS ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -flto -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++17 -fPIC -DUSE_CUDA=0 -I$(INCDIR)
+    CXXFLAGS ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -flto -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++14 -fPIC -DUSE_CUDA=0 -I$(INCDIR)
     LDFLAGS  ?= -shared -flto -fopenmp
     OBJECTS  = $(patsubst $(SRCDIR)/%.cpp,$(BUILDDIR)/%.o,$(CPP_SOURCES))
 

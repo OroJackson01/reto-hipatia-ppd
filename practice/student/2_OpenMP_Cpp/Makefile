@@ -9,7 +9,7 @@
 # ==============================================================================
 
 CXX ?= g++
-CXXFLAGS ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -flto -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++17 -fPIC -Iinclude
+CXXFLAGS ?= -O3 -march=native -fno-trapping-math -fno-signed-zeros -fno-math-errno -funroll-loops -flto -Wno-deprecated-openmp -fopenmp -Wall -Wextra -std=c++14 -fPIC -Iinclude
 LDFLAGS ?= -shared -flto -fopenmp
 
 SRCDIR = src
