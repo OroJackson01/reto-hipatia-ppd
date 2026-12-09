@@ -1,0 +1,141 @@
+================================================================================
+ANÁLISIS DE DEPENDENCIAS DE DATOS Y TAREAS - SIMULADOR URBANO HIPATIA
+================================================================================
+Proyecto: Reto Final PPD (Rama: entrega-final / New)
+Fuentes inspeccionadas:
+  - Python (Referencia): modules/hipatia_view/, modules/hipatia_rad/,
+    modules/hipatia_thermal/, practice/student/execution.py
+  - C++14 (Validado): practice/student/1_Secuencial_Cpp/src/
+    (view_kernel.cpp, rad_kernel.cpp, thermal_kernel.cpp)
+Gráficas generadas (300 DPI, 4140 x 2820 px):
+  - benchmarks/plots/grafo_dependencias_{view,rad,thermal}.png
+  - Grafos_Dep_Mod/grafo_dependencias_{view,rad,thermal}.png
+
+--------------------------------------------------------------------------------
+1. MODELO GEOMÉTRICO / VISIÓN (hipatia_view)
+--------------------------------------------------------------------------------
+Archivos clave:
+  create_patches.py, prepare_cells.py, obstacles_precalculation.py,
+  ray_tracing.py, calculate_weights_sky_patches.py, calculate_view_factors.py,
+  view_kernel.cpp
+
+A. Cadena secuencial de etapas y flujo de datos:
+  1) create_patches:
+     - Entrada: Geometría urbana (superficies, vértices, normales) y resolución.
+     - Proceso: Discretización de la semiesfera en P parches equisólidos.
+     - Salida: patch_data (P x 4) y vectores dirección a_all (P x 3).
+  2) prepare_cells:
+     - Entrada: Superficies urbanas y patch_data.
+     - Proceso: Aplanado de celdas urbanas (N celdas), cálculo de auto-obstrucción
+       ("self") y asignación base de cielo ("sky", tau=1) y sumidero ("sink", tau=0).
+     - Salida: Vectores cells, cell_surface y matrices base (N x P).
+  3) obstacles_precalculation:
+     - Entrada: Geometría urbana, cells, cell_surface, max_distance, vf_limit.
+     - Proceso: Aplicación de filtros jerárquicos de poda:
+         * F1: Celda origen es pared compartida (shared_wall_cells).
+         * F2.1 - F2.7: Misma superficie, visibilidad mutua entre superficies y
+           celdas, distancia máxima, celdas cubiertas, cota superior de factor
+           de visión (vf_limit) y celdas en contacto opacas (contact_cell).
+     - Salida: Estructura dispersa CSR de candidatos (CellCandidates),
+       shared_wall_cells y contact_cell.
+  4) ray_tracing / run_view_ray_tracing_c:
+     - Entrada: CellCandidates (CSR), patch_data, a_all, triángulos y transmisividad.
+     - Proceso: Filtro angular F3 (ventana de parche), intersección rayo-plano,
+       test baricéntrico en triángulos (1 impacto por superficie) y producto de
+       transmisividades acumuladas tau_{i,p}.
+     - Salida: viewed_surfaces (N x P) y transmissivity_patches tau (N x P).
+  5) Bifurcación final independiente:
+     - Rama 5a -> calculate_weights_sky_patches:
+       Calcula pesos de cielo W_sky (P_sky x N) usando ángulos sólidos y máscara
+       de elevación positiva.
+     - Rama 5b -> calculate_view_factors / run_view_factors_c:
+       Integra factores de visión para cada celda origen i respecto a las N
+       celdas destino, Sink (col N) y Sky (col N+1), generando VF en R^{N x (N+2)}.
+
+B. Estructura de paralelismo:
+  - Independencia total por celda origen (origin_idx en [0, N)) en ray_tracing y
+    calculate_view_factors: cada fila i de salida (out_labels[i, :], out_tau[i, :],
+    VF[i, :]) se escribe de forma disjunta sin condiciones de carrera ni
+    dependencias cruzadas entre celdas.
+
+--------------------------------------------------------------------------------
+2. MODELO DE RADIACIÓN DE ONDA CORTA (hipatia_rad)
+--------------------------------------------------------------------------------
+Archivos clave:
+  beam_irradiance.py, diffuse_irradiance.py, reflected_irradiance.py,
+  global_irradiance.py, annual_cell_shading_metrics.py, energy_balance.py,
+  rad_kernel.cpp
+
+A. Barrera secuencial de entrada:
+  - Dependencia estricta hipatia_view -> hipatia_rad (en execution.py):
+    El módulo de radiación no puede iniciarse hasta que view haya completado
+    el cálculo de VF y de la matriz de transmisividad tau (N x P).
+
+B. Precálculo matricial invariante en el tiempo (se ejecuta 1 sola vez, O(N^3)):
+  - En reflected_irradiance.py / rad_kernel.cpp:
+    * Construcción del sistema lineal de interreflexiones difusas:
+      (I - diag(rho) * VF) * J = diag(rho) * (E_beam + E_diffuse)
+    * Formación de la matriz constante del sistema: A = I - diag(rho) * VF (N x N).
+    * Inversión única en doble precisión (FP64): A^{-1}.
+    * Operador óptico constante: M = VF * A^{-1} en R^{N x N}.
+
+C. Bucle horario paralelizable (t = 0 .. 8760, horizonte T = 8760 h):
+  1) calculate_beam_irradiance:
+     - Calcula irradiancia directa E_beam(i, t) a partir de BHI(t), posición
+       solar (azimut, elevación) y transmisividad tau_{i, p*(t)}.
+     - Independiente elemento a elemento para todo par (i, t).
+  2) calculate_diffuse_irradiance_* (modelos isotropic y anisotropic del dpto.):
+     - Independiente de calculate_beam_irradiance; calcula E_diffuse(i, t) a
+       partir de DHI(t), factores de cielo y transmisividad de parches.
+  3) calculate_reflected_irradiance:
+     - Para cada hora diurna t, forma RHS(:, t) = rho * (E_beam(:, t) + E_diffuse(:, t))
+       y obtiene la irradiancia reflejada E_refl(:, t) = M * RHS(:, t).
+     - CERO dependencia temporal: la hora t no depende de t-1 ni de t+1.
+  4) calculate_global_irradiance:
+     - Suma elemento a elemento: E_global(i, t) = E_beam(i, t) + E_diffuse(i, t) + E_refl(i, t).
+  5) Reducciones y métricas finales:
+     - calculate_annual_cell_shading_metrics: agregación mensual (12) y anual
+       (8760 h) por celda (ratios BSR, DSR, GSR, RR, SSR y beam_sun_hours).
+     - calculate_energy_balance: integración anual del distrito (absorbed,
+       to_sky, to_sink, lost y balance energético global).
+
+--------------------------------------------------------------------------------
+3. MODELO TÉRMICO URBANO (hipatia_thermal)
+--------------------------------------------------------------------------------
+Archivos clave:
+  hipatia_thermal.py, long_wave_radiation.py, surface_balance.py,
+  thermal_kernel.cpp
+
+A. Precálculo invariante en el tiempo (se ejecuta 1 sola vez, O(N^3)):
+  - En LongWaveRadiation.__init__ / _view_factor_matrix():
+    * Construye la matriz de intercambio radiativo de onda larga:
+      F = I + diag(eps - 1) * FF
+    * Calcula su factorización LU / inversa F^{-1} y las sumas por fila:
+      FF_row_sums_i = sum_j FF_{i,j}.
+
+B. Doble estructura de dependencias (Recurrencia temporal + Independencia espacial):
+  1) Eje temporal estrictamente secuencial (t = 0 .. 8760, T = 8761 pasos):
+     - Recurrencia estricta t-1 -> t por inercia térmica de los cerramientos:
+       * SurfaceBalance.convolution(..., step=t) acumula la historia térmica CTF
+         de las h = min(t, NumRoots) horas previas (NumRoots = 100) sobre las
+         series Ts_i, Ts_o, qs_i y qs_o.
+       * El predictor lineal inicial (k = 0) depende directamente de las
+         temperaturas consolidadas en t-1 y t-2.
+       * Consecuencia: el bucle externo de 8.761 horas NO es paralelizable.
+
+  2) Solver iterativo de punto fijo intra-paso (k = 1 .. 100, secuencial en k):
+     - Dentro de cada hora t, las iteraciones k se ejecutan secuencialmente hasta
+       que todas las celdas cumplen el criterio de convergencia (< 0.05 % de
+       error relativo entre iteraciones k y k-1), momento en el que se consolida
+       el estado del paso t para alimentar t+1.
+
+  3) Región de independencia espacial (para toda celda j en [0, N) dentro de k):
+     - En cada iteración k de la hora t, el cálculo de las N celdas carece de
+       dependencias cruzadas entre columnas j:
+       * Convolución CTF por columna j y predictor lineal.
+       * LongWaveRadiation.rad_heat_flux: cálculo de potencia emisiva E_bs,o(j),
+         resolución de radiosidad J = F^{-1} * E_bs,o y flujo neto q_rdl,o(i).
+       * SurfaceBalance.surface_temperatures: resolución de N sistemas lineales
+         2 x 2 independientes (uno por celda j) para obtener Ts_i^(k)(j),
+         Ts_o^(k)(j) y los flujos convectivos/conductivos qs_i, qs_o.
+================================================================================

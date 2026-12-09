@@ -103,8 +103,9 @@ LOW_RAM_SIZES = ("base", "medium")
 LOW_RAM_THRESHOLD_GB = 9.0
 
 DEFAULT_REPS = 3
-DEFAULT_OMP_THREADS = (1, 2, 4, 8, 12)
+DEFAULT_OMP_THREADS = (1, 3, 6, 9, 12)
 DEFAULT_MPI_RANKS = (1, 2, 4)
+DEFAULT_LOCAL_MPI_CONFIGS = ((1, 6), (1, 12), (2, 3), (2, 6))
 
 RAW_FIELDS = [
   "timestamp",
@@ -1117,21 +1118,29 @@ def _build_worker_batches(args: argparse.Namespace) -> list[dict]:
           })
 
     elif impl == IMPL_MPI:
-      ranks_list = list(dict.fromkeys(getattr(args, "mpi_ranks", DEFAULT_MPI_RANKS)))
-      explicit_omp = getattr(args, "omp_threads", None)
+      explicit_configs = getattr(args, "mpi_configs", None)
       tasks = make_tasks(args.reps)
       if tasks:
-        for ranks in ranks_list:
-          omp_candidates = (
-            sorted(set(explicit_omp))
-            if explicit_omp is not None
-            else [max(1, max_cpus // max(1, ranks))]
-          )
-          for omp_per_rank in omp_candidates:
+        if explicit_configs:
+          for ranks, omp_per_rank in dict.fromkeys(explicit_configs):
             batches.append({
               "suite": "mpi", "impl": IMPL_MPI,
-              "mpi_ranks": ranks, "omp_threads": omp_per_rank, "tasks": tasks,
+              "mpi_ranks": int(ranks), "omp_threads": int(omp_per_rank), "tasks": tasks,
             })
+        else:
+          ranks_list = list(dict.fromkeys(getattr(args, "mpi_ranks", DEFAULT_MPI_RANKS)))
+          explicit_omp = getattr(args, "omp_threads", None)
+          for ranks in ranks_list:
+            omp_candidates = (
+              sorted(set(explicit_omp))
+              if explicit_omp is not None
+              else [max(1, max_cpus // max(1, ranks))]
+            )
+            for omp_per_rank in omp_candidates:
+              batches.append({
+                "suite": "mpi", "impl": IMPL_MPI,
+                "mpi_ranks": ranks, "omp_threads": omp_per_rank, "tasks": tasks,
+              })
 
   return batches
 
@@ -1440,13 +1449,17 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
   )
 
 
-def add_mpi_arguments(parser: argparse.ArgumentParser, default_omp_threads: list[int] | None = None) -> None:
+def add_mpi_arguments(
+  parser: argparse.ArgumentParser,
+  default_omp_threads: list[int] | None = None,
+  default_mpi_ranks: list[int] | None = tuple(DEFAULT_MPI_RANKS),
+) -> None:
   parser.add_argument(
     "--mpi-ranks",
     nargs="+",
     type=int,
-    default=list(DEFAULT_MPI_RANKS),
-    help="Número de procesos/ranks MPI a barrer (por defecto: 1 2 4).",
+    default=list(default_mpi_ranks) if default_mpi_ranks is not None else None,
+    help="Número de procesos/ranks MPI a barrer (por defecto: 1 2 4 o perfil simétrico local).",
   )
   parser.add_argument(
     "--omp-threads",
@@ -1524,7 +1537,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     nargs="+",
     type=int,
     default=None,
-    help="Hilos OpenMP (por defecto: 1 2 4 8 12 en 2_OpenMP_Cpp; CPUs // ranks en 3_MPI_Cpp).",
+    help="Hilos OpenMP (por defecto: 1 3 6 9 12 en 2_OpenMP_Cpp; CPUs // ranks en 3_MPI_Cpp).",
   )
   parser.add_argument("--mpi-ranks", nargs="+", type=int, default=list(DEFAULT_MPI_RANKS))
   parser.add_argument("--hostfile", type=Path, default=None)

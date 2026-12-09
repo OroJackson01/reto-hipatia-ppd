@@ -161,6 +161,7 @@ def plot_02_amdahl(summary_rows: list[dict], out_dir: Path) -> None:
 
   fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
   max_t = 1
+  all_threads: set[int] = set()
 
   for sz in sizes:
     sz_rows = sorted(
@@ -173,6 +174,7 @@ def plot_02_amdahl(summary_rows: list[dict], out_dir: Path) -> None:
     speedups = [float(r["speedup_parallel"]) for r in sz_rows]
     effs = [float(r["efficiency"]) for r in sz_rows]
     max_t = max(max_t, max(threads))
+    all_threads.update(threads)
 
     ax1.plot(threads, speedups, marker="o", linewidth=2, label=sz)
     ax2.plot(threads, effs, marker="s", linewidth=2, label=sz)
@@ -182,6 +184,8 @@ def plot_02_amdahl(summary_rows: list[dict], out_dir: Path) -> None:
   ax1.set_title(f"Escalabilidad Fuerte: Speedup ($S_N$) [{sky}]")
   ax1.set_xlabel("Hilos OpenMP ($N$)")
   ax1.set_ylabel("Speedup Paralelo ($T_{1h} / T_{Nh}$)")
+  if all_threads:
+    ax1.set_xticks(sorted(all_threads))
   ax1.grid(True, linestyle="--", alpha=0.4)
   ax1.legend()
 
@@ -190,6 +194,8 @@ def plot_02_amdahl(summary_rows: list[dict], out_dir: Path) -> None:
   ax2.set_xlabel("Hilos OpenMP ($N$)")
   ax2.set_ylabel("Eficiencia ($E_N$)")
   ax2.set_ylim(0, 1.15)
+  if all_threads:
+    ax2.set_xticks(sorted(all_threads))
   ax2.grid(True, linestyle="--", alpha=0.4)
   ax2.legend()
 
@@ -429,9 +435,17 @@ def plot_06_gpu_vs_cpu(summary_rows: list[dict], out_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 # Gráficas del Tema 4 (Evaluación del rendimiento)
 # ---------------------------------------------------------------------------
-OMP_THREADS = [1, 2, 4, 8, 12]
 SIZE_COLORS = {"base": "#4e79a7", "medium": "#59a14f", "large": "#f28e2b", "xlarge": "#e15759"}
 SKY_ES = {"isotropic": "isotrópico", "anisotropic": "anisotrópico"}
+MPI_PAIR_COLORS = ["#4e79a7", "#e15759", "#59a14f", "#f28e2b", "#76b7b2", "#b07aa1"]
+
+
+def _omp_threads(summary_rows: list[dict], sky: str | None = None) -> list[int]:
+  return sorted({
+    int(r["omp_threads"])
+    for r in summary_rows
+    if r["impl"] == "2_OpenMP_Cpp" and (sky is None or r["sky_model"] == sky)
+  })
 
 
 def _idx(summary_rows: list[dict]) -> dict:
@@ -447,19 +461,29 @@ def _t(idx: dict, impl: str, sky: str, size: str, rk: int, th: int) -> float:
 
 
 def plot_07_phase_breakdown(summary_rows: list[dict], out_dir: Path) -> None:
-  """07: T = T_view + T_rad + T_thermal para las 6 configuraciones, por tamaño (un PNG por cielo)."""
+  """07: T = T_view + T_rad + T_thermal para las configuraciones principales, por tamaño (un PNG por cielo)."""
   idx = _idx(summary_rows)
+  omp_max = max(_omp_threads(summary_rows) or [12])
+  gpu_threads = sorted({
+    int(r["omp_threads"]) for r in summary_rows if r["impl"] == "4_GPU_Cpp"
+  })
+  gpu_max = max(gpu_threads) if gpu_threads else omp_max
+  mpi_pairs_present = sorted({
+    (int(r["mpi_ranks"]), int(r["omp_threads"]))
+    for r in summary_rows
+    if r["impl"] == "3_MPI_Cpp"
+  })
   configs = [
     ("Python", "0_Secuencial_Python", 1, 1),
     ("C++ 1h", "1_Secuencial_Cpp", 1, 1),
-    ("OMP 12h", "2_OpenMP_Cpp", 1, 12),
-    ("GPU+12h", "4_GPU_Cpp", 1, 12),
-    ("MPI 1 PC\n2r×3h", "3_MPI_Cpp", 2, 3),
-    ("MPI 2 PCs\n2r×6h", "3_MPI_Cpp", 2, 6),
+    (f"OMP {omp_max}h", "2_OpenMP_Cpp", 1, omp_max),
+    (f"GPU+{gpu_max}h", "4_GPU_Cpp", 1, gpu_max),
   ]
+  for rk, th in mpi_pairs_present:
+    configs.append((f"MPI\n{rk}r×{th}h", "3_MPI_Cpp", rk, th))
   parts = [("t_view_mean", "view", "#4e79a7"), ("t_rad_mean", "rad", "#f28e2b"), ("t_thermal_mean", "thermal", "#e15759")]
   for sky in _ordered_skies(summary_rows):
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    fig, axes = plt.subplots(2, 2, figsize=(max(14, 1.8 * len(configs)), 10))
     axes_flat = axes.flatten()
     for sub_idx, (ax, size) in enumerate(zip(axes_flat, SIZE_ORDER)):
       max_y = 0.0
@@ -496,19 +520,37 @@ def plot_08_speedup(summary_rows: list[dict], out_dir: Path) -> None:
   """08: Speedup algorítmico (T_cpp1/T_N) y absoluto (T_py/T_N) vs hilos OpenMP, con recta ideal S=N."""
   idx = _idx(summary_rows)
   skies = _ordered_skies(summary_rows)
+  if not skies:
+    return
   fig, axes = plt.subplots(1, len(skies), figsize=(7.5 * len(skies), 5.5), squeeze=False)
   for ax, sky in zip(axes[0], skies):
-    for size in SIZE_ORDER:
+    omp_threads = _omp_threads(summary_rows, sky)
+    sizes = _ordered_sizes([r for r in summary_rows if r["sky_model"] == sky])
+    for size in sizes:
       t_py = _t(idx, "0_Secuencial_Python", sky, size, 1, 1)
       t_cpp = _t(idx, "1_Secuencial_Cpp", sky, size, 1, 1)
-      tn = [_t(idx, "2_OpenMP_Cpp", sky, size, 1, n) for n in OMP_THREADS]
-      ax.plot(OMP_THREADS, [t_cpp / t for t in tn], "o-", color=SIZE_COLORS[size], label=f"{size}: algorítmico ($T_{{C++1}}/T_N$)")
-      ax.plot(OMP_THREADS, [t_py / t for t in tn], "s--", color=SIZE_COLORS[size], alpha=0.7, label=f"{size}: absoluto ($T_{{Py}}/T_N$)")
-    ax.plot([1, 12], [1, 12], "k:", linewidth=2, label="Ideal lineal ($S_N=N$)")
+      alg_pts = [
+        (n, t_cpp / t)
+        for n in omp_threads
+        for t in [_t(idx, "2_OpenMP_Cpp", sky, size, 1, n)]
+        if not np.isnan(t_cpp) and not np.isnan(t) and t > 0
+      ]
+      abs_pts = [
+        (n, t_py / t)
+        for n in omp_threads
+        for t in [_t(idx, "2_OpenMP_Cpp", sky, size, 1, n)]
+        if not np.isnan(t_py) and not np.isnan(t) and t > 0
+      ]
+      if alg_pts:
+        ax.plot([p[0] for p in alg_pts], [p[1] for p in alg_pts], "o-", color=SIZE_COLORS[size], label=f"{size}: algorítmico ($T_{{C++1}}/T_N$)")
+      if abs_pts:
+        ax.plot([p[0] for p in abs_pts], [p[1] for p in abs_pts], "s--", color=SIZE_COLORS[size], alpha=0.7, label=f"{size}: absoluto ($T_{{Py}}/T_N$)")
+    if omp_threads:
+      ax.plot([omp_threads[0], omp_threads[-1]], [omp_threads[0], omp_threads[-1]], "k:", linewidth=2, label="Ideal lineal ($S_N=N$)")
+      ax.set_xticks(omp_threads)
     ax.set_xlabel("Hilos OpenMP ($N$)")
     ax.set_ylabel("Speedup $S_N$")
     ax.set_title(f"Speedup OpenMP - cielo {SKY_ES.get(sky, sky)}")
-    ax.set_xticks(OMP_THREADS)
     ax.grid(True, linestyle="--", alpha=0.4)
     ax.legend(fontsize=7, ncol=2)
   fig.tight_layout()
@@ -516,56 +558,84 @@ def plot_08_speedup(summary_rows: list[dict], out_dir: Path) -> None:
   plt.close(fig)
 
 
-def _mpi_pairs():
-  return [("1 PC (Torre) 2r×3h vs 1r×3h", 3, "#4e79a7"), ("2 PCs (Torre+Portátil) 2r×6h vs 1r×6h", 6, "#e15759")]
+def _mpi_pairs(summary_rows: list[dict], sky: str) -> list[tuple[str, int, str]]:
+  mpi_rows = [r for r in summary_rows if r["impl"] == "3_MPI_Cpp" and r["sky_model"] == sky]
+  ranks_by_th: dict[int, set[int]] = {}
+  for r in mpi_rows:
+    ranks_by_th.setdefault(int(r["omp_threads"]), set()).add(int(r["mpi_ranks"]))
+  common_th = sorted(th for th, rks in ranks_by_th.items() if 1 in rks and 2 in rks)
+  return [
+    (f"2r×{th}h vs 1r×{th}h", th, MPI_PAIR_COLORS[i % len(MPI_PAIR_COLORS)])
+    for i, th in enumerate(common_th)
+  ]
 
 
 def _plot_omp_and_mpi(summary_rows: list[dict], out_dir: Path, fname: str, kind: str) -> None:
   """Fila superior: OpenMP vs hilos. Fila inferior: MPI rk=1 -> rk=2. kind: 'eff' (E_N) o 'par' (P)."""
   idx = _idx(summary_rows)
   skies = _ordered_skies(summary_rows)
+  if not skies:
+    return
   fig, axes = plt.subplots(2, len(skies), figsize=(7.5 * len(skies), 10), squeeze=False)
   for c, sky in enumerate(skies):
     ax = axes[0][c]
-    for size in SIZE_ORDER:
+    omp_threads = _omp_threads(summary_rows, sky)
+    sizes = _ordered_sizes([r for r in summary_rows if r["sky_model"] == sky])
+    for size in sizes:
       t_cpp = _t(idx, "1_Secuencial_Cpp", sky, size, 1, 1)
       t1 = _t(idx, "2_OpenMP_Cpp", sky, size, 1, 1)
-      tn = [_t(idx, "2_OpenMP_Cpp", sky, size, 1, n) for n in OMP_THREADS]
-      if kind == "eff":
-        ys = [t_cpp / (n * t) for n, t in zip(OMP_THREADS, tn)]
-      else:
-        ys = [t1 / t for t in tn]
-      ax.plot(OMP_THREADS, ys, "o-", color=SIZE_COLORS[size], label=size)
+      pts = []
+      for n in omp_threads:
+        t = _t(idx, "2_OpenMP_Cpp", sky, size, 1, n)
+        if np.isnan(t) or t <= 0:
+          continue
+        if kind == "eff":
+          if not np.isnan(t_cpp):
+            pts.append((n, t_cpp / (n * t)))
+        else:
+          if not np.isnan(t1):
+            pts.append((n, t1 / t))
+      if pts:
+        ax.plot([p[0] for p in pts], [p[1] for p in pts], "o-", color=SIZE_COLORS[size], label=size)
     if kind == "eff":
       ax.axhline(1.0, color="k", linestyle=":", label="Ideal ($E_N=1$)")
       ax.set_ylabel("Eficiencia $E_N = T_{C++1}/(N\\cdot T_N)$")
       ax.set_ylim(0, 1.15)
       ax.set_title(f"Eficiencia OpenMP - {SKY_ES.get(sky, sky)}")
     else:
-      ax.plot([1, 12], [1, 12], "k:", label="Ideal ($P=N$)")
+      if omp_threads:
+        ax.plot([omp_threads[0], omp_threads[-1]], [omp_threads[0], omp_threads[-1]], "k:", label="Ideal ($P=N$)")
       ax.set_ylabel("Paralelabilidad $P = TP_1/TP_N$ (OpenMP 1h vs $N$h)")
       ax.set_title(f"Paralelabilidad OpenMP - {SKY_ES.get(sky, sky)}")
     ax.set_xlabel("Hilos OpenMP ($N$)")
-    ax.set_xticks(OMP_THREADS)
+    if omp_threads:
+      ax.set_xticks(omp_threads)
     ax.grid(True, linestyle="--", alpha=0.4)
     ax.legend(fontsize=8)
 
     ax = axes[1][c]
-    width = 0.38
-    for j, (lab, th, col) in enumerate(_mpi_pairs()):
+    pairs = _mpi_pairs(summary_rows, sky)
+    width = 0.76 / max(1, len(pairs))
+    for j, (lab, th, col) in enumerate(pairs):
       vals = []
-      for size in SIZE_ORDER:
+      valid_idx = []
+      for s_i, size in enumerate(sizes):
         t1 = _t(idx, "3_MPI_Cpp", sky, size, 1, th)
         t2 = _t(idx, "3_MPI_Cpp", sky, size, 2, th)
+        if np.isnan(t1) or np.isnan(t2) or t2 <= 0:
+          continue
         p = t1 / t2
         vals.append(p / 2 if kind == "eff" else p)
-      xs = np.arange(len(SIZE_ORDER)) + (j - 0.5) * width
+        valid_idx.append(s_i)
+      if not vals:
+        continue
+      xs = np.array(valid_idx, dtype=float) + (j - (len(pairs) - 1) / 2) * width
       bars = ax.bar(xs, vals, width, color=col, label=lab)
       for b, v in zip(bars, vals):
         ax.text(b.get_x() + b.get_width() / 2, v, f"{v:.2f}", ha="center", va="bottom", fontsize=8)
     ax.axhline(1.0 if kind == "eff" else 2.0, color="k", linestyle=":", label="Ideal")
-    ax.set_xticks(np.arange(len(SIZE_ORDER)))
-    ax.set_xticklabels(SIZE_ORDER)
+    ax.set_xticks(np.arange(len(sizes)))
+    ax.set_xticklabels(sizes)
     ax.set_xlabel("Tamaño del problema")
     ax.set_ylabel("$E_N = P/2$ (MPI 1 → 2 ranks)" if kind == "eff" else "$P = TP_{1r}/TP_{2r}$ (MPI)")
     ax.set_title(f"{'Eficiencia' if kind == 'eff' else 'Paralelabilidad'} MPI - {SKY_ES.get(sky, sky)}")
@@ -577,7 +647,7 @@ def _plot_omp_and_mpi(summary_rows: list[dict], out_dir: Path, fname: str, kind:
 
 
 def plot_09_efficiency(summary_rows: list[dict], out_dir: Path) -> None:
-  """09: Eficiencia E_N = S_N/N para OpenMP (1..12 h) y MPI (rk 1 vs 2)."""
+  """09: Eficiencia E_N = S_N/N para OpenMP y MPI (rk 1 vs 2)."""
   _plot_omp_and_mpi(summary_rows, out_dir, "09_eficiencia.png", "eff")
 
 
@@ -587,20 +657,37 @@ def plot_10_parallelizability(summary_rows: list[dict], out_dir: Path) -> None:
 
 
 def plot_11_amdahl(summary_rows: list[dict], out_dir: Path) -> None:
-  """11: Curvas de Amdahl S_N <= 1/(s + (1-s)/N) con s estimada a 12 hilos; cota 1/s por tamaño."""
+  """11: Curvas de Amdahl S_N <= 1/(s + (1-s)/N) con s estimada al máximo de hilos; cota 1/s por tamaño."""
   idx = _idx(summary_rows)
   skies = _ordered_skies(summary_rows)
-  ns = np.linspace(1, 32, 200)
+  if not skies:
+    return
   fig, axes = plt.subplots(1, len(skies), figsize=(7.5 * len(skies), 5.5), squeeze=False)
   for ax, sky in zip(axes[0], skies):
-    for size in SIZE_ORDER:
+    omp_threads = _omp_threads(summary_rows, sky)
+    sizes = _ordered_sizes([r for r in summary_rows if r["sky_model"] == sky])
+    ns = np.linspace(1, max(32, max(omp_threads) if omp_threads else 12), 200)
+    for size in sizes:
       t1 = _t(idx, "2_OpenMP_Cpp", sky, size, 1, 1)
-      meas = [t1 / _t(idx, "2_OpenMP_Cpp", sky, size, 1, n) for n in OMP_THREADS]
-      s12 = meas[-1]
-      s = (1 / s12 - 1 / 12) / (1 - 1 / 12)
-      ax.plot(ns, 1 / (s + (1 - s) / ns), "-", color=SIZE_COLORS[size], label=f"{size}: $S$={s:.2f}, cota $1/S$={1 / s:.1f}x")
-      ax.axhline(1 / s, color=SIZE_COLORS[size], linestyle=":", alpha=0.6)
-      ax.plot(OMP_THREADS, meas, "o", color=SIZE_COLORS[size])
+      if np.isnan(t1) or t1 <= 0:
+        continue
+      pts = [
+        (n, t1 / t)
+        for n in omp_threads
+        for t in [_t(idx, "2_OpenMP_Cpp", sky, size, 1, n)]
+        if not np.isnan(t) and t > 0
+      ]
+      if not pts:
+        continue
+      n_max, s_max = pts[-1]
+      if n_max > 1 and s_max > 0:
+        s = (1 / s_max - 1 / n_max) / (1 - 1 / n_max)
+        if s > 0:
+          ax.plot(ns, 1 / (s + (1 - s) / ns), "-", color=SIZE_COLORS[size], label=f"{size}: $S$={s:.2f}, cota $1/S$={1 / s:.1f}x")
+          ax.axhline(1 / s, color=SIZE_COLORS[size], linestyle=":", alpha=0.6)
+      ax.plot([p[0] for p in pts], [p[1] for p in pts], "o", color=SIZE_COLORS[size])
+    if omp_threads:
+      ax.set_xticks(omp_threads)
     ax.set_xlabel("Hilos OpenMP ($N$)")
     ax.set_ylabel("Speedup $S_N$ (vs OpenMP 1h)")
     ax.set_title(f"Ley de Amdahl - {SKY_ES.get(sky, sky)} (puntos = medidos)")
