@@ -71,6 +71,8 @@ all: info $(TARGET)
 
 $(TARGET): $(OBJECTS)
 	$(NVCC) $(NVCC_LDFLAGS) -o $@ $^
+	@if defined CUDA_PATH for %%D in ("$(CUDA_PATH)\bin" "$(CUDA_PATH)\bin\x64") do @if exist "%%~D" for %%F in (cudart64_*.dll cublas64_*.dll cublasLt64_*.dll) do @if exist "%%~D\%%F" copy /Y "%%~D\%%F" . >nul
+	@if defined VCToolsRedistDir for /D %%V in ("$(VCToolsRedistDir)\x64\Microsoft.VC*.OpenMP") do @if exist "%%~V\vcomp140.dll" copy /Y "%%~V\vcomp140.dll" . >nul
 
 $(BUILDDIR)/%.obj: $(SRCDIR)/%.cpp
 	@$(MKDIR)
@@ -134,6 +136,7 @@ ifeq ($(OS),Windows_NT)
 	@if exist $(TARGET) del /Q /F $(TARGET)
 	@if exist libhipatia_native.exp del /Q /F libhipatia_native.exp
 	@if exist libhipatia_native.lib del /Q /F libhipatia_native.lib
+	@for %%F in (cudart64_*.dll cublas64_*.dll cublasLt64_*.dll vcomp140.dll) do @if exist "%%F" del /Q /F "%%F"
 else
 	rm -rf $(BUILDDIR) $(TARGET)
 endif
