@@ -692,7 +692,7 @@ def compute_summary(raw_csv: Path, summary_csv: Path) -> list[dict]:
     if key not in raw_by_key:
       stats_by_key[key] = {
         "suite": row.get("suite", "mpi" if key[0] == IMPL_MPI else "local"),
-        "n_reps": int(row["n_reps"]),
+        "n_reps": int(row["n_reps"]) if str(row.get("n_reps", "")).strip() else 1,
         "t_total_mean": float(row["t_total_mean"]),
         "t_total_median": float(row["t_total_median"]),
         "t_total_std": float(row["t_total_std"]),
