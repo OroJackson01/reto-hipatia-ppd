@@ -240,15 +240,22 @@ def _dll_search_dirs() -> list[str]:
       dirs.insert(0, gxx_dir)
   cuda_env = os.environ.get("CUDA_PATH")
   if cuda_env:
-    cuda_bin = str(Path(cuda_env) / "bin")
-    if cuda_bin not in dirs:
-      dirs.append(cuda_bin)
+    for sub in ("bin", os.path.join("bin", "x64")):
+      cuda_bin = str(Path(cuda_env) / sub)
+      if cuda_bin not in dirs:
+        dirs.append(cuda_bin)
   cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
   if cuda_root.is_dir():
-    for vdir in sorted(cuda_root.glob("v*/bin"), reverse=True):
+    for vdir in sorted(list(cuda_root.glob("v*/bin")) + list(cuda_root.glob("v*/bin/x64")), reverse=True):
       s_vdir = str(vdir)
       if s_vdir not in dirs:
         dirs.append(s_vdir)
+  vc_redist = os.environ.get("VCToolsRedistDir")
+  if vc_redist and Path(vc_redist).is_dir():
+    for omp_dir in Path(vc_redist).glob("x64/Microsoft.VC*.OpenMP"):
+      s_omp = str(omp_dir)
+      if s_omp not in dirs:
+        dirs.append(s_omp)
   if os.path.isdir(MSMPI_BIN) and MSMPI_BIN not in dirs:
     dirs.append(MSMPI_BIN)
   return [d for d in dirs if os.path.isdir(d)]

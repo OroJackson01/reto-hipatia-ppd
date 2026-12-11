@@ -19,10 +19,10 @@ import run_benchmarks as engine  # noqa: E402
 
 def _print_gpu_backend_banner() -> None:
   """Informa si libhipatia_native en 4_GPU_Cpp está activa con CUDA o en fallback CPU OpenMP."""
-  engine.register_dll_dirs()
   dll = engine.native_library_for(engine.IMPL_GPU)
   if dll is None:
     return
+  engine.register_dll_dirs([str(dll.parent)])
   try:
     lib = ctypes.CDLL(str(dll))
     if hasattr(lib, "hipatia_gpu_device_name"):
